@@ -778,8 +778,8 @@ def _new_fmap():
 def _bind(fn, btype, bid, direction, state, mode=0):
     return {
         "fn": fn, "type": btype, "id": bid, "dir": direction, "state": state,
-        "mode": mode, "flags": 0, "short": 0, "short_ms": 400,
-        "min_ms": 150, "fade_ms": 80,
+        "mode": mode, "flags": 0, "short": 0, "short_ms": 0,
+        "min_ms": 0, "fade_ms": 0,
     }
 
 
@@ -1136,6 +1136,17 @@ def motor_json():
     now = time.time()
     diag = m.setdefault("diag", {"applied": 0, "applied_forward": m["forward"],
                                  "last": now})
+    # /api/motor and /api/emergency may create a partial diag dict; fill the
+    # missing fields so a bare POST followed by GET does not raise KeyError.
+    diag.setdefault("applied", int(m.get("speed") or 0))
+    diag.setdefault("applied_forward", bool(m["forward"]))
+    diag.setdefault("last", now)
+    if float(m.get("bench_until") or 0) and now > float(m["bench_until"]):
+        m["speed"] = 0
+        diag["applied"] = 0
+        diag["applied_forward"] = bool(m["forward"])
+        diag["last"] = now
+        m["bench_until"] = 0
     target = int(m["speed"])
     forward = bool(m["forward"])
     if bool(diag["applied_forward"]) != forward:
@@ -1165,14 +1176,20 @@ def motor_json():
     duty = int(round(applied * 1023.0 / 126.0))
     bemf = int(round(applied * 12000.0 / 126.0))
     moving = applied > 0
+    bemf_pin = int(round(bemf / 11820.0 * 1620.0)) if moving else 0
+    low_packet = 0 < duty < 84
     return ok(speed=target, forward=forward,
               targetSpeed=target, targetForward=forward,
               appliedSpeed=applied, appliedForward=forward,
-              duty=duty, dutyMax=1023,
-              railMv=16000, railMotorMv=16000,
+              duty=duty, dutyAvg=duty, dutyMax=1023,
+              railMv=16000, railMotorMv=16000, railTrackMv=16000,
               bemfMv=bemf, bemfMotorMv=bemf, bemfFilteredMv=bemf,
+              bemfFilteredMotorMv=bemf, bemfDiffMotorMv=bemf,
+              bemfDiffPinMv=bemf_pin, bemf1PinMv=bemf_pin, bemf2PinMv=0,
+              bemfSampleOk=True,
               bemfEnabled=True, bemfValid=moving, bemfAcquired=moving,
               bemfClosedLoop=moving, openLoop=False, pidOk=moving,
+              lowPacket=low_packet,
               corr=0, err=0, windowUs=300,
               inhibited=False, inhibit=0, tickAgeMs=0,
               mode=mode, modeName=mode_name)
@@ -1272,10 +1289,20 @@ def bemf_json():
         speed = int(round(12 + (126 - 12) * i / (count - 1))) if count > 1 else 12
         frac = int(round(20 + 60 * i / (count - 1))) if count > 1 else 20
         points.append({"speed": speed, "frac": frac})
+    steps = []
+    for i, pt in enumerate(points):
+        duty_pct = 12 + (95 - 12) * (i / (count - 1) if count > 1 else 0)
+        dut = int(round(duty_pct * 1023 / 100))
+        rail = 13800
+        b1 = int(round(rail * pt["frac"] / 100))
+        steps.append({"s": i + 1, "dut": dut, "spd": pt["speed"], "rail": rail,
+                      "b1": b1, "b2": 0, "dv": b1, "frac": pt["frac"],
+                      "q": 90, "st": 0})
     return ok(active=b["active"], progress=b["progress"], total=b["total"],
               valid=b["valid"], stored=b["stored"], use=b["use"],
               runId=b["runId"], result=b["result"], error=b["error"],
-              errorCode=b["errorCode"], points=points, profile=profile)
+              errorCode=b["errorCode"], phase=b.get("phase", ""),
+              points=points, steps=steps, profile=profile)
 
 
 def tracks_json():
@@ -1343,9 +1370,36 @@ def handle_api(method, path, query, body):
             add_log("Режим", "DC (аналог)" if s["mode"] == "dc" else "DCC")
         return 200, ok(mode=s["mode"])
 
+    if path == "/api/motor/duty":
+        m = s["motor"]
+        duty = max(0, min(1023, as_int(q1(query, "duty"), 0)))
+        if duty <= 0:
+            m["speed"] = 0
+            diag = m.setdefault("diag", {})
+            diag["applied"] = 0
+            diag["applied_forward"] = bool(m["forward"])
+            diag["last"] = time.time()
+            m["bench_until"] = 0
+            return 200, ok(duty=0, lowPacket=False)
+        forward = as_bool(q1(query, "forward"), True)
+        # The bench test drives raw PWM; mirror that as a speed target so the
+        # diagnostics and low-PWM wizard see realistic BEMF telemetry.
+        spd = max(1, min(126, int(round(duty * 126.0 / 1023.0))))
+        m["speed"] = spd
+        m["forward"] = forward
+        diag = m.setdefault("diag", {})
+        diag["applied"] = spd
+        diag["applied_forward"] = forward
+        diag["last"] = time.time()
+        ms = max(100, min(5000, as_int(q1(query, "ms"), 5000)))
+        m["bench_until"] = time.time() + ms / 1000.0
+        add_log("Мотор", "тест ШИМ duty=%d (%d%%)" % (duty, int(round(duty * 100.0 / 1023.0))))
+        return 200, ok(duty=duty, lowPacket=duty < 84)
+
     if path == "/api/motor":
         if method == "POST":
             m = s["motor"]
+            m["bench_until"] = 0
             old_forward = bool(m["forward"])
             if q1(query, "speed") is not None:
                 m["speed"] = max(0, min(126, as_int(q1(query, "speed"), 0)))
@@ -1360,6 +1414,7 @@ def handle_api(method, path, query, body):
 
     if path == "/api/emergency":
         s["motor"]["speed"] = 0
+        s["motor"]["bench_until"] = 0
         s["motor"].setdefault("diag", {})["applied"] = 0
         s["audio"]["playing"] = False
         s["audio"]["active_slot"] = 0
@@ -1500,6 +1555,12 @@ def handle_api(method, path, query, body):
     if path == "/api/cv/all":
         return 200, ok(count=CV_COUNT, values=list(s["cv"]))
 
+    if path == "/api/cv/read":
+        idx = as_int(q1(query, "index"), 0)
+        if 1 <= idx <= CV_COUNT:
+            return 200, ok(index=idx, value=s["cv"][idx - 1])
+        return 200, {"ok": False, "error": "bad cv index"}
+
     if path == "/api/cv/write":
         idx = as_int(q1(query, "index"), 0)
         val = max(0, min(255, as_int(q1(query, "value"), 0)))
@@ -1523,8 +1584,8 @@ def handle_api(method, path, query, body):
                     "id": as_int(q1(query, "id"), 0), "dir": as_int(q1(query, "dir"), 0),
                     "state": as_int(q1(query, "state"), 2), "mode": as_int(q1(query, "mode"), 0),
                     "flags": as_int(q1(query, "flags"), 0), "short": as_int(q1(query, "short"), 0),
-                    "short_ms": as_int(q1(query, "short_ms"), 400), "min_ms": as_int(q1(query, "min_ms"), 150),
-                    "fade_ms": as_int(q1(query, "fade_ms"), 80),
+                    "short_ms": as_int(q1(query, "short_ms"), 0), "min_ms": as_int(q1(query, "min_ms"), 0),
+                    "fade_ms": as_int(q1(query, "fade_ms"), 0),
                 })
                 add_log("Функция", "привязка добавлена")
                 return 200, ok(count=len(s["binds"]))
@@ -1575,8 +1636,10 @@ def handle_api(method, path, query, body):
             if b["progress"] >= b["total"]:
                 b["active"] = False
                 b["result"] = "succeeded"
+                b["phase"] = "done"
                 b["stored"] = True
                 b["valid"] = True
+                b["use"] = True
                 p = b.setdefault("profile", {})
                 p["measured"] = b["total"]
                 p["stalled"] = 0
@@ -1589,7 +1652,15 @@ def handle_api(method, path, query, body):
                 p["kd"] = 5
                 p["quality"] = 88
                 p["pidApplied"] = bool(b.get("apply_pid"))
+                p["pwmMin"] = 12
+                p["pwmStart"] = 20
+                p["pwmMax"] = 95
+                p["optimalUs"] = 1000
+                p["dwellMs"] = 2000
+                p["sensorOk"] = True
                 add_log("BEMF", "калибровка завершена и сохранена")
+            else:
+                b["phase"] = "curve"
         return 200, bemf_json()
 
     if path == "/api/bemf/calibrate":
@@ -1617,8 +1688,8 @@ def handle_api(method, path, query, body):
         elif as_bool(q1(query, "start"), False):
             mode, total, settle, apply_pid = _bemf_start_config(query)
             b.update(active=True, progress=0, total=total, result="running",
-                     error="none", errorCode=0, runId=b["runId"] + 1,
-                     apply_pid=apply_pid)
+                     phase="curve", error="none", errorCode=0,
+                     runId=b["runId"] + 1, apply_pid=apply_pid)
             b["profile"] = {"mode": mode, "planned": total, "measured": 0,
                             "stalled": 0, "ceiling": 0, "first": 0,
                             "firstFrac": 0, "settle": settle, "gain": 0,

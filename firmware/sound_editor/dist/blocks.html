@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8" />
@@ -876,7 +876,7 @@ let revisionConflict=null;
 const REFERENCE_ID="__reference__";
 const REFERENCE_PROJECT_ID="locomotive_default";
 const MAX_SAVED_PROJECTS=10;
-let activeProjectId=REFERENCE_ID,referenceMode=false;
+let activeProjectId=REFERENCE_ID,referenceMode=false,deviceReferenceActive=false;
 let packImportPending=null,packImportToken=0;
 let soundFiles=[],diagnostics=[],assets={},assetsReady=false,pendingApply=null,lastSavedProject=null;
 let history=[],hIndex=-1,lastSig=null;
@@ -2072,10 +2072,14 @@ function _compileFlat(){
   /* Keep an editor copy inside the ignored `editor` object so a project can be
      loaded back from the device. It is optional and omitted when it would push
      the request over the device body limit. */
+  /* Keep the device output mapping inside the project as well. The firmware
+     restores this mapping when the project is applied and after an NVS erase,
+     so AUX/light routing travels with the sound pack and the built-in scheme. */
   const v2={format:"sound-blocks",schemaVersion:2,id:project.id,name:project.name,
     mix:project.mix||{blocks:project.blocks,links:project.links,texts:project.texts||[]},
     schemes:project.schemes||[],vars:project.vars||[],
-    editor:{viewport:project.editor.viewport,snap:project.editor.snap,mode:project.editor.mode,activeScheme:project.editor.activeScheme}};
+    editor:{viewport:project.editor.viewport,snap:project.editor.snap,mode:project.editor.mode,activeScheme:project.editor.activeScheme,
+      outputMapVersion:1,bindTuples:currentBindTuples(),auxChannels:currentAuxChannels(),auxCfg:currentAuxCfg()}};
   payload.editor.project=v2;
   let noEditorCopy=false;
   try{if(new TextEncoder().encode(JSON.stringify(payload)).length>120000){delete payload.editor.project;noEditorCopy=true;}}catch(e){delete payload.editor.project;noEditorCopy=true;}
@@ -2168,7 +2172,11 @@ function sourceBindingEntries(b){
   }
   return out;
 }
-function desiredBindings(){
+/* Outputs live only in Mixes. Always derive them from the mix graph: in
+   scheme view project.blocks is the scheme, which contains no output blocks,
+   so an unwrapped call would look like "no outputs" and wipe the device. */
+function desiredBindings(){return withMix(desiredBindingsMix);}
+function desiredBindingsMix(){
   const out=[],seen=new Set();
   const add=(fn,type,id,dir,state,cond)=>{if(!(fn>=0&&fn<=28))return;
     const c=cond&&!cond.unsupported?cond:null;
@@ -2200,7 +2208,8 @@ function desiredBindings(){
 }
 /* Device AUX indices: 0=F0F, 1=F0R, 2..8=AUX1..7. Editor channels are
    0=headlights, 1..7=AUX1..7. Channel 0 applies to both headlight directions. */
-function auxConfigs(){
+function auxConfigs(){return withMix(auxConfigsMix);}
+function auxConfigsMix(){
   const out=[],seen=new Set();
   const add=(ch,level,effect)=>{if(ch<0||ch>8||seen.has(ch))return;seen.add(ch);out.push({ch,level:level|0,effect:effect|0});};
   for(const b of outputBlocks()){
@@ -2211,6 +2220,12 @@ function auxConfigs(){
   return out;
 }
 const bindKey=b=>b.fn+":"+b.type+":"+b.id+":"+(b.dir|0)+":"+(b.state|0)+":"+(b.flags|0)+":"+(b.short|0)+":"+(b.short_ms|0)+":"+(b.min_ms|0)+":"+(b.fade_ms|0);
+/* Device output mapping stored inside the project. The firmware parses these
+   compact tuples when it installs/applies the scheme (after an NVS erase the
+   function bindings otherwise fall back to the legacy F0-only factory map). */
+function currentBindTuples(){return desiredBindings().map(bindKey);}
+function currentAuxChannels(){return auxConfigs().map(c=>c.ch);}
+function currentAuxCfg(){return auxConfigs().map(c=>(c.ch|0)+":"+(c.level|0)+":"+(c.effect|0));}
 
 /* ---- client validation ---------------------------------------------- */
 function validate(){return withMix(_validate);}
@@ -2444,6 +2459,7 @@ async function refreshStatus(){
     const srvActive=s.active!==false&&!!srvId&&srvRev>0;
     const isRefActive=!srvActive||srvId===REFERENCE_PROJECT_ID;
     activeProjectId=isRefActive?REFERENCE_ID:srvId;
+    deviceReferenceActive=srvActive&&srvId===REFERENCE_PROJECT_ID;
     if(firstCheck){
       /* Opening the editor follows the device: load the active project. A
        * draft of the same active project is kept so unsaved edits survive a
@@ -2460,9 +2476,29 @@ async function refreshStatus(){
         if(project.id!==REFERENCE_PROJECT_ID)loadDefaultProject();
         referenceMode=true;
         activeProjectId=REFERENCE_ID;
+        /* A fresh page with no saved draft starts with the built-in project
+           but savedSig is null; the device reference is that same project. */
+        if(savedSig===null)savedSig=projectSig();
         activeProjectAutoLoadDone=true;
       }else{
         activeProjectAutoLoadDone=true;
+      }
+      /* Make the decoder's output mapping match the project shown for the
+       * active graph. This repairs a device whose NVS function bindings were
+       * lost while the sound scheme survived (for example after a full flash);
+       * it is only done when the shown project really is the active graph. */
+      const activeIsReference=srvActive&&srvId===REFERENCE_PROJECT_ID;
+      if((referenceMode&&activeIsReference)||(!referenceMode&&project.id===srvId)){
+        const syncProjectId=referenceMode?REFERENCE_ID:project.id;
+        setTimeout(function(){
+          if(!online||busy)return;
+          /* Re-check right before writing: the user may have loaded another
+             project or the device may have switched while the timer waited. */
+          const stillShown=syncProjectId===REFERENCE_ID
+            ?(referenceMode&&project.id===REFERENCE_PROJECT_ID&&deviceReferenceActive)
+            :(!referenceMode&&project.id===syncProjectId&&activeProjectId===syncProjectId);
+          if(stillShown)applyOutputs({skipVolumes:true}).catch(function(){});
+        },300);
       }
     }
     /* savedId/revision describe the project loaded in the editor, not the
@@ -2536,7 +2572,8 @@ async function doValidate(){
   }catch(e){setStatus(t("st_error_prefix")+e.message);}finally{busy=false;refreshButtons();}
 }
 async function doSave(opts){
-  const force=!!(opts&&opts.force),ui=!!(opts&&opts.ui);
+  const force=!!(opts&&opts.force),ui=!!(opts&&opts.ui),activateOpt=!!(opts&&opts.activate);
+  let activate=activateOpt;
   if(busy)return;
   if(referenceMode){
     /* The reference project is immutable: saving it creates an editable
@@ -2550,6 +2587,11 @@ async function doSave(opts){
     knownProjectNames.add(normProjectName(name));
     project.name=name;
     project.id=makeProjectId(project.id||project.name||"reference");
+    /* Saving a copy of the currently active reference makes the copy the
+       device project: otherwise the new project is stored but the decoder
+       keeps the old id, so live highlighting and the written outputs never
+       match it. */
+    activate=activate||deviceReferenceActive;
     referenceMode=false;savedId="";revision=0;savedSig=null;revisionConflict=null;
     render();updateSaveButton();
   }
@@ -2576,7 +2618,7 @@ async function doSave(opts){
       return;
     }
   }
-  const wasActive=project.id===activeProjectId;
+  const wasActive=activate||project.id===activeProjectId;
   busy=true;refreshButtons();setStatus(t("st_saving"));
   if(ui){saveOverlayShow();await nextPaint();}
   try{project.editor.bindTuples=desiredBindings().map(bindKey);project.editor.auxChannels=auxConfigs().map(c=>c.ch);
@@ -2674,13 +2716,13 @@ function autoSaveProject(){
   };
   tick();
 }
-function volumeBlock(){return project.blocks.find(b=>b.type==="volume");}
+function volumeBlock(){return project.mix.blocks.find(b=>b.type==="volume");}
 async function applyVolumes(){
   const v=volumeBlock();if(!v)return;
   try{await req("/api/audio/volume?"+qs({master:v.master|0,engine:v.engine|0,effects:v.effects|0}),{method:"POST"});}catch(e){}
 }
-async function applyOutputs(){
-  await applyVolumes();
+async function applyOutputs(opts){
+  if(!(opts&&opts.skipVolumes))await applyVolumes();
   const desired=desiredBindings();
   const list=async()=>(await req("/api/func-map?view=bind")).binds||[];
   const existing=await list();
@@ -2698,12 +2740,20 @@ async function applyOutputs(){
     await req("/api/func-map?bind=1&remove=1&idx="+idx,{method:"POST"});
   }
   const desiredAux=auxConfigs(),desiredAuxCh=new Set(desiredAux.map(c=>c.ch));
+  let curAux=null;
+  try{const ax=await req("/api/aux/cfg");if(ax&&Array.isArray(ax.aux))curAux=ax.aux;}catch(e){}
   for(let ch=0;ch<=8;ch++){
-    if(!desiredAuxCh.has(ch)){try{await req("/api/aux/cfg?"+qs({ch:ch,level:0,effect:0}),{method:"POST"});}catch(e){}}
+    const want=desiredAuxCh.has(ch)?desiredAux.find(c=>c.ch===ch):null;
+    const level=want?want.level|0:0,effect=want?want.effect|0:0;
+    const have=curAux&&curAux[ch];
+    /* Avoid rewriting the same AUX level/effect on every editor open: it is
+       persisted in NVS and would wear flash for no functional change. */
+    if(have&&(Number(have.level)||0)===level&&(Number(have.effect)||0)===effect)continue;
+    try{await req("/api/aux/cfg?"+qs({ch:ch,level:level,effect:effect}),{method:"POST"});}catch(e){}
   }
-  for(const c of desiredAux){try{await req("/api/aux/cfg?"+qs({ch:c.ch,level:c.level,effect:c.effect}),{method:"POST"});}catch(e){}}
   project.editor.bindTuples=desired.map(bindKey);
   project.editor.auxChannels=desiredAux.map(c=>c.ch);
+  project.editor.auxCfg=currentAuxCfg();
   saveDraft();
 }
 
@@ -2779,9 +2829,11 @@ async function activateReference(){
     loadDefaultProject();
     ensureProjectTitle(project);
     diagnostics=[];renderDiag();
-    referenceMode=true;activeProjectId=REFERENCE_ID;savedId="";revision=0;savedSig=projectSig();revisionConflict=null;
+    referenceMode=true;activeProjectId=REFERENCE_ID;deviceReferenceActive=true;savedId="";revision=0;savedSig=projectSig();revisionConflict=null;
     render();
     updateSaveButton();
+    /* The reference is active again: restore its output mapping as well. */
+    try{await applyOutputs({skipVolumes:true});}catch(e){}
     setStatus(t("st_reference_active"));
     await refreshSavedProjects();
   }catch(e){setStatus(t("st_load_error")+e.message);}
@@ -2795,7 +2847,10 @@ async function activateSavedProject(p){
   try{
     if(!(await adoptActiveDeviceProject(p.id,p.revision,{manual:true})))throw new Error(t("st_no_editor_copy"));
     await applyActiveProject(p.id,p.revision);
-    referenceMode=false;activeProjectId=p.id;
+    /* The output mapping is project data: write it as soon as the project
+       becomes the active one, not only when it was saved from here. */
+    await applyOutputs();
+    referenceMode=false;activeProjectId=p.id;deviceReferenceActive=false;
     setStatus(t("st_project_activated")+project.name);
     await refreshSavedProjects();
   }catch(e){setStatus(t("st_load_error")+e.message);}
@@ -2896,7 +2951,7 @@ async function cloneReferenceProject(){
   try{
     prepareClone(defaultProject(),name,true);
     busy=false;refreshButtons();
-    if(online)doSave();else setStatus(t("st_new_scheme"));
+    if(online)doSave({activate:deviceReferenceActive});else setStatus(t("st_new_scheme"));
   }catch(e){busy=false;refreshButtons();setStatus(t("st_load_error")+e.message);}
 }
 async function renameSavedProject(p){
@@ -4795,7 +4850,16 @@ function liveIdsEqual(a,b){
  * only valid while the editor graph equals the graph applied on the device.
  * Any local edit (deleting a link, changing a scheme) invalidates it: mapping
  * stale device states through a new payload highlighted unrelated blocks. */
-function liveMappingFresh(){return !!savedId&&savedSig!==null&&sigEquivalent(savedSig,projectSig());}
+function liveMappingFresh(){
+  /* The built-in reference project has no savedId, but the decoder's default
+     graph is compiled from exactly this project (test 29c keeps them in sync),
+     so live highlighting is valid while that reference graph is active. Local
+     edits still invalidate it, and the livePoll id/revision checks reject a
+     different or older graph. */
+  if(savedSig===null||!sigEquivalent(savedSig,projectSig()))return false;
+  if(referenceMode)return project.id===REFERENCE_PROJECT_ID;
+  return !!savedId&&!pendingApply;
+}
 /* Inactive effect channels rest in their silent "<block>_off" entry state.
  * Highlighting them made every cue look active at once. */
 function liveStateActive(id){return !!id&&!/_off$/.test(id);}
@@ -4872,6 +4936,13 @@ async function livePoll(){
     if(project.id&&st.id&&st.id!==project.id){
       liveIds=new Set();liveBadges={};liveBadgeSig="";applyLiveHighlight(liveIds);
       liveSetState("mismatch");return;
+    }
+    /* The device may still run the previous applied revision after a draft
+       save or a refused/pending apply. Channel mappings are revision-specific,
+       so highlight only when the applied revision is the saved one. */
+    if(!referenceMode&&(Number(st.revision)||0)!==revision){
+      liveIds=new Set();liveBadges={};liveBadgeSig="";applyLiveHighlight(liveIds);
+      liveSetState("stale");return;
     }
     if(!liveMappingFresh()){
       liveIds=new Set();liveBadges={};liveBadgeSig="";applyLiveHighlight(liveIds);

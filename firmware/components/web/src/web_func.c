@@ -17,6 +17,7 @@
 #include "freertos/semphr.h"
 #include "settings.h"
 #include "sound.h"
+#include "sound_graph_store.h"
 
 static const char *TAG_FUNC = "web";
 
@@ -604,10 +605,20 @@ void web_apply_function(uint8_t fn, bool state)
         char tag[8];
         web_format_outputs(des, aux, sizeof(aux));
         snprintf(tag, sizeof(tag), "F%u", (unsigned)fn);
+        /* With canonical bindings the legacy per-key dir/speed fields are
+         * unused; report the actual motion state instead of misleading
+         * dashes. In graph mode sound is owned by the scheme, not by a slot. */
+        const bool canonical = s_func_bind_present || s_func_bind_count > 0U;
+        const char *dir_text = canonical
+            ? (s_motion_forward ? "вперёд" : "назад")
+            : web_dir_name(m->dir);
+        const char *spd_text = canonical
+            ? (s_motion_speed != 0U ? "движ." : "стоп")
+            : web_spd_name(m->speed);
         web_log_event(tag, "%s | AUX: %s | звук: %s | напр: %s | скор: %s",
                       state ? "ВКЛ" : "ВЫКЛ", aux,
-                      sounds_used ? sounds : "—",
-                      web_dir_name(m->dir), web_spd_name(m->speed));
+                      scheme_on ? "схема" : (sounds_used ? sounds : "—"),
+                      dir_text, spd_text);
     }
 
     if (s_func_mutex != NULL) {
@@ -747,16 +758,23 @@ static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
 
     if (settings_func_bind_save(tmp, n) != ESP_OK) {
         ESP_LOGW(TAG_FUNC, "web_func_bind_commit: NVS save failed, rolling back");
+        /* The new bindings were already applied to the outputs above. Put the
+         * hardware back on the restored list too; otherwise RAM/NVS say "old"
+         * while the AUX/light pins keep the rejected new state. */
         if (s_func_mutex == NULL) {
             memcpy(s_func_bind, old, sizeof(old));
             s_func_bind_count = old_n;
             s_func_bind_present = old_present;
+            func_outputs_force_off_locked();
+            func_apply_output_locked(0);
             return false;
         }
         if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE) {
             memcpy(s_func_bind, old, sizeof(old));
             s_func_bind_count = old_n;
             s_func_bind_present = old_present;
+            func_outputs_force_off_locked();
+            func_apply_output_locked(0);
             xSemaphoreGive(s_func_mutex);
         } else {
             ESP_LOGW(TAG_FUNC, "web_func_bind_commit: rollback lock busy");
@@ -788,8 +806,259 @@ bool web_func_bind_remove(size_t idx)
     return web_func_bind_commit(tmp, n);
 }
 
+/* ---- output mapping carried by the active sound project -----------------
+ *
+ * The editor stores the device mapping inside its embedded project copy:
+ *   editor.project.editor.bindTuples = ["fn:type:id:dir:state:flags:short:short_ms:min_ms:fade_ms", ...]
+ *   editor.project.editor.auxCfg     = ["ch:level:effect", ...]
+ * Keeping it with the graph makes AUX/light routing part of the sound pack.
+ * The legacy NVS binding store is still authoritative for projects that do
+ * not carry this metadata (old graphs, hand-edited bindings).
+ */
 
+static bool web_bind_tuple_parse(const char *text, func_binding_t *out)
+{
+    unsigned fn = 0, type = 0, id = 0, dir = 0, state = 0;
+    unsigned flags = 0, short_table = 0, short_ms = 0, min_ms = 0, fade_ms = 0;
+    char extra = 0;
+    if (text == NULL || out == NULL ||
+        sscanf(text, "%u:%u:%u:%u:%u:%u:%u:%u:%u:%u%c", &fn, &type, &id, &dir, &state,
+               &flags, &short_table, &short_ms, &min_ms, &fade_ms, &extra) != 10) {
+        return false;
+    }
+    if (fn >= SETTINGS_FUNC_MAP_COUNT ||
+        type < FUNC_TARGET_OUTPUT || type > FUNC_TARGET_LOGIC ||
+        dir > FUNC_DIR_REV || state > FUNC_STATE_STOPPED ||
+        flags > 0xFFU || short_table > 0xFFU ||
+        short_ms > 0xFFFFU || min_ms > 0xFFFFU || fade_ms > 0xFFFFU) {
+        return false;
+    }
+    bool id_ok = type == FUNC_TARGET_OUTPUT ? id <= 8U
+                 : type == FUNC_TARGET_LOGIC ? (id >= 1U && id <= 8U)
+                 : type == FUNC_TARGET_SLOT ? (id >= 1U && id <= SETTINGS_MAX_TRACKS)
+                 : id <= 0xFFU;
+    if (!id_ok) return false;
+    memset(out, 0, sizeof(*out));
+    out->used = 1;
+    out->fn = (uint8_t)fn;
+    out->target_type = (uint8_t)type;
+    out->target_id = (uint8_t)id;
+    out->dir = (uint8_t)dir;
+    out->state = (uint8_t)state;
+    out->flags = (uint8_t)flags;
+    out->short_table = (uint8_t)short_table;
+    out->short_ms = (uint16_t)short_ms;
+    out->min_ms = (uint16_t)min_ms;
+    out->fade_ms = (uint16_t)fade_ms;
+    return true;
+}
 
+static bool web_aux_tuple_parse(const char *text, uint8_t *ch, uint8_t *level, uint8_t *effect)
+{
+    unsigned c = 0, lv = 0, fx = 0;
+    char extra = 0;
+    if (text == NULL || ch == NULL || level == NULL || effect == NULL ||
+        sscanf(text, "%u:%u:%u%c", &c, &lv, &fx, &extra) != 3) {
+        return false;
+    }
+    if (c >= SETTINGS_AUX_COUNT || lv > 100U || fx >= AUXIO_EFFECT_COUNT) return false;
+    *ch = (uint8_t)c;
+    *level = (uint8_t)lv;
+    *effect = (uint8_t)fx;
+    return true;
+}
+
+/* Position of the opening '[' of a JSON array value for a top-level-looking
+ * quoted key. Keys are unique in the editor metadata, and the tuple values
+ * contain only digits and colons, so no full JSON parser is needed here. */
+static const char *web_json_array_start(const char *json, const char *key)
+{
+    if (json == NULL || key == NULL) return NULL;
+    char needle[40];
+    int n = snprintf(needle, sizeof(needle), "\"%s\"", key);
+    if (n < 0 || (size_t)n >= sizeof(needle)) return NULL;
+    const char *p = strstr(json, needle);
+    if (p == NULL) return NULL;
+    p += (size_t)n;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != ':') return NULL;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return *p == '[' ? p : NULL;
+}
+
+static bool web_json_next_string(const char **cursor, char *out, size_t capacity, bool *done)
+{
+    const char *p = *cursor;
+    for (;;) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') { ++p; continue; }
+        break;
+    }
+    if (*p == ']') {
+        *done = true;
+        *cursor = p + 1;
+        return true;
+    }
+    if (*p != '"') return false;
+    ++p;
+    size_t n = 0;
+    while (*p != '\0' && *p != '"') {
+        if (*p == '\\' || n + 1U >= capacity) return false;
+        out[n++] = *p++;
+    }
+    if (*p != '"') return false;
+    out[n] = '\0';
+    *cursor = p + 1;
+    *done = false;
+    return true;
+}
+
+static bool web_bindings_equal(const func_binding_t *a, const func_binding_t *b, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (a[i].used != b[i].used || a[i].fn != b[i].fn ||
+            a[i].target_type != b[i].target_type || a[i].target_id != b[i].target_id ||
+            a[i].dir != b[i].dir || a[i].state != b[i].state ||
+            a[i].mode != b[i].mode || a[i].flags != b[i].flags ||
+            a[i].short_table != b[i].short_table || a[i].short_ms != b[i].short_ms ||
+            a[i].min_ms != b[i].min_ms || a[i].fade_ms != b[i].fade_ms) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Only projects written by an editor that stamps the mapping schema carry
+ * trustworthy bindTuples/auxCfg. Older editor copies normalize those keys to
+ * empty arrays; treating them as authoritative would clear F0 and all AUX. */
+static bool web_json_output_map_version(const char *json)
+{
+    const char *p = strstr(json, "\"outputMapVersion\"");
+    if (p == NULL) return false;
+    p += strlen("\"outputMapVersion\"");
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != ':') return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != '1') return false;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return *p == ',' || *p == '}';
+}
+
+bool web_func_apply_project_outputs(const char *json, size_t len)
+{
+    if (json == NULL || len == 0U || !web_json_output_map_version(json)) return false;
+    func_binding_t *binds = NULL;
+    size_t bind_count = 0;
+    bool have_binds = false;
+    settings_aux_cfg_t aux[SETTINGS_AUX_COUNT];
+    memset(aux, 0, sizeof(aux));
+    bool have_aux = false;
+
+    const char *array = web_json_array_start(json, "bindTuples");
+    if (array != NULL) {
+        binds = calloc(FUNC_BIND_MAX, sizeof(*binds));
+        if (binds == NULL) return false;
+        bool ok = true, done = false;
+        const char *p = array + 1;
+        while (!done) {
+            char item[96];
+            if (!web_json_next_string(&p, item, sizeof(item), &done)) { ok = false; break; }
+            if (done) break;
+            if (bind_count >= FUNC_BIND_MAX || !web_bind_tuple_parse(item, &binds[bind_count])) {
+                ok = false;
+                break;
+            }
+            ++bind_count;
+        }
+        have_binds = ok;
+    }
+
+    array = web_json_array_start(json, "auxCfg");
+    if (array != NULL) {
+        bool ok = true, done = false;
+        const char *p = array + 1;
+        while (!done) {
+            char item[32];
+            if (!web_json_next_string(&p, item, sizeof(item), &done)) { ok = false; break; }
+            if (done) break;
+            uint8_t ch = 0, level = 0, effect = 0;
+            if (!web_aux_tuple_parse(item, &ch, &level, &effect)) { ok = false; break; }
+            aux[ch].level = level;
+            aux[ch].effect = effect;
+        }
+        have_aux = ok;
+    }
+
+    bool handled = false;
+    if (have_binds) {
+        bool same = false;
+        bool locked = s_func_mutex != NULL &&
+                      xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE;
+        if (locked) {
+            same = s_func_bind_present && s_func_bind_count == bind_count &&
+                   web_bindings_equal(s_func_bind, binds, bind_count);
+            xSemaphoreGive(s_func_mutex);
+        }
+        if (!same) {
+            if (web_func_bind_commit(binds, bind_count)) {
+                (void)settings_func_bind_version_save(SETTINGS_FUNC_BIND_VERSION);
+            } else {
+                ESP_LOGW(TAG_FUNC, "project output bindings were not saved");
+            }
+        }
+        handled = true;
+    }
+    if (have_aux) {
+        settings_aux_cfg_t current[SETTINGS_AUX_COUNT];
+        web_func_aux_snapshot(current);
+        for (uint8_t ch = 0; ch < SETTINGS_AUX_COUNT; ++ch) {
+            if (current[ch].level == aux[ch].level && current[ch].effect == aux[ch].effect) continue;
+            if (web_func_aux_update(ch, aux[ch].level, aux[ch].effect) != WEB_AUX_UPDATE_OK) {
+                ESP_LOGW(TAG_FUNC, "project AUX config for channel %u was not saved", (unsigned)ch);
+            }
+        }
+        handled = true;
+    }
+    free(binds);
+    return handled;
+}
+
+/* Recompute light/AUX outputs from the current binding list. Used after a
+ * project mapping was applied while maintenance suppressed actuation, once
+ * the maintenance window is closed. */
+void web_func_reapply_outputs(void)
+{
+    if (s_func_mutex == NULL) {
+        func_apply_output_locked(0);
+        return;
+    }
+    if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE) {
+        func_apply_output_locked(0);
+        xSemaphoreGive(s_func_mutex);
+    } else {
+        ESP_LOGW(TAG_FUNC, "web_func_reapply_outputs: function lock busy");
+    }
+}
+
+bool web_func_sync_outputs_from_active_project(void)
+{
+    sound_graph_status_t st;
+    memset(&st, 0, sizeof(st));
+    sound_graph_status_get(&st);
+    if (!st.active || st.id[0] == '\0' || st.revision == 0U) return false;
+    char *json = NULL;
+    size_t len = 0;
+    uint32_t actual = 0;
+    if (sg_store_read(st.id, st.revision, &json, &len, &actual) != ESP_OK || json == NULL) {
+        free(json);
+        return false;
+    }
+    bool handled = web_func_apply_project_outputs(json, len);
+    free(json);
+    return handled;
+}
 
 
 esp_err_t web_func_init(void)
@@ -860,6 +1129,13 @@ esp_err_t web_func_init(void)
                                aux_effect_period(s_aux_cfg[i].effect));
             if (err != ESP_OK) return err;
         }
+    }
+    /* The active sound project carries its output mapping (F-key -> AUX/light,
+     * AUX level/effect). Restore it here so a full flash or NVS erase cannot
+     * leave AUX dark while the scheme and sounds are still installed. Projects
+     * without that metadata keep the legacy binding store loaded above. */
+    if (web_func_sync_outputs_from_active_project()) {
+        ESP_LOGI(TAG_FUNC, "output mapping restored from the active sound project");
     }
     return ESP_OK;
 }

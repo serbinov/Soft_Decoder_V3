@@ -1,4 +1,4 @@
-﻿/* Sound-pack import transaction, journal and boot recovery. */
+/* Sound-pack import transaction, journal and boot recovery. */
 
 #include "web.h"
 #include "web_internal.h"
@@ -629,6 +629,12 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
     }
     pack_tx_free(ptx);
     ptx = NULL;
+    if (scheme_applied) {
+        /* The scheme carries its F-key/output/AUX mapping inside the editor
+         * copy; apply it together with the graph so AUX works right away. */
+        (void)web_func_apply_project_outputs(scheme_json, scheme_len);
+        web_func_reapply_outputs();
+    }
 
     ESP_LOGI(TAG_PACK, "PACK: %lu file(s), %lu bytes, scheme=%d",
              (unsigned long)wav_count, (unsigned long)total_data, (int)scheme_applied);

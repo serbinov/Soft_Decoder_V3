@@ -3829,6 +3829,118 @@ static void test_web_func_init_seeds_empty_store(void)
     mock_bind_version_ret = ESP_OK;
 }
 
+
+static void test_project_output_mapping_applies(void)
+{
+    const char *json =
+        "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+        "\"bindTuples\":[\"3:1:2:0:0:0:0:0:0:0\",\"0:1:0:1:2:0:0:0:0:0\"],"
+        "\"auxCfg\":[\"2:75:3\"]}}}}";
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind_count = 0;
+    s_func_bind_present = false;
+    memset(s_aux_cfg, 0, sizeof(s_aux_cfg));
+    s_func_mutex = (SemaphoreHandle_t)1;
+    s_actuation_ready = true;
+    s_maintenance_owner = NULL;
+    mock_bind_save_calls = 0;
+    mock_bind_save_ret = 0;
+    mock_aux_save_ret = 0;
+    TEST_ASSERT_TRUE(web_func_apply_project_outputs(json, strlen(json)));
+    TEST_ASSERT_EQUAL_UINT32(2, s_func_bind_count);
+    TEST_ASSERT_EQUAL_UINT8(3, s_func_bind[0].fn);
+    TEST_ASSERT_EQUAL_UINT8(FUNC_TARGET_OUTPUT, s_func_bind[0].target_type);
+    TEST_ASSERT_EQUAL_UINT8(2, s_func_bind[0].target_id);
+    TEST_ASSERT_EQUAL_UINT8(0, s_func_bind[1].fn);
+    TEST_ASSERT_EQUAL_UINT8(1, s_func_bind[1].dir);
+    TEST_ASSERT_EQUAL_UINT8(2, s_func_bind[1].state);
+    TEST_ASSERT_EQUAL_UINT8(75, s_aux_cfg[2].level);
+    TEST_ASSERT_EQUAL_UINT8(3, s_aux_cfg[2].effect);
+    TEST_ASSERT_EQUAL_UINT8(0, s_aux_cfg[0].level);
+    TEST_ASSERT_TRUE(mock_bind_save_calls > 0U);
+}
+
+static void test_project_output_mapping_requires_schema_marker(void)
+{
+    const char *legacy =
+        "{\"editor\":{\"project\":{\"editor\":{\"bindTuples\":[],\"auxCfg\":[]}}}}";
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind[0].used = 1;
+    s_func_bind[0].fn = 0;
+    s_func_bind[0].target_type = FUNC_TARGET_OUTPUT;
+    s_func_bind[0].target_id = 0;
+    s_func_bind_count = 1;
+    s_func_bind_present = true;
+    memset(s_aux_cfg, 0, sizeof(s_aux_cfg));
+    s_func_mutex = (SemaphoreHandle_t)1;
+    TEST_ASSERT_FALSE(web_func_apply_project_outputs(legacy, strlen(legacy)));
+    TEST_ASSERT_EQUAL_UINT32(1, s_func_bind_count);
+    TEST_ASSERT_EQUAL_UINT8(1, s_func_bind[0].used);
+
+    const char *marked =
+        "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+        "\"bindTuples\":[\"0:9:0:0:0:0:0:0:0:0\"],\"auxCfg\":[]}}}}";
+    TEST_ASSERT_TRUE(web_func_apply_project_outputs(marked, strlen(marked)));
+    TEST_ASSERT_EQUAL_UINT32(1, s_func_bind_count);
+    TEST_ASSERT_EQUAL_UINT8(0, s_func_bind[0].target_id);
+    TEST_ASSERT_EQUAL_UINT8(0, s_aux_cfg[0].level);
+}
+
+static void test_project_output_mapping_empty_and_invalid(void)
+{
+    const char *empty =
+        "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+        "\"bindTuples\":[],\"auxCfg\":[]}}}}";
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind[0].used = 1;
+    s_func_bind[0].fn = 1;
+    s_func_bind[0].target_type = FUNC_TARGET_OUTPUT;
+    s_func_bind[0].target_id = 2;
+    s_func_bind_count = 1;
+    s_func_bind_present = true;
+    memset(s_aux_cfg, 0, sizeof(s_aux_cfg));
+    s_func_mutex = (SemaphoreHandle_t)1;
+    TEST_ASSERT_TRUE(web_func_apply_project_outputs(empty, strlen(empty)));
+    TEST_ASSERT_EQUAL_UINT32(0, s_func_bind_count);
+
+    const char *bad =
+        "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+        "\"bindTuples\":[\"1:1:99\"],\"auxCfg\":[]}}}}";
+    TEST_ASSERT_TRUE(web_func_apply_project_outputs(bad, strlen(bad)));
+    TEST_ASSERT_EQUAL_UINT32(0, s_func_bind_count);
+}
+
+static void test_output_mapping_sync_from_active_project(void)
+{
+    const char *json =
+        "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+        "\"bindTuples\":[\"4:1:3:0:0:0:0:0:0:0\"],\"auxCfg\":[\"3:50:1\"]}}}}";
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s", json);
+    mock_graph_revision = 1;
+    memset(&mock_graph_status, 0, sizeof(mock_graph_status));
+    mock_graph_status.active = true;
+    snprintf(mock_graph_status.id, sizeof(mock_graph_status.id), "demo");
+    mock_graph_status.revision = 1;
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind_count = 0;
+    s_func_bind_present = false;
+    memset(s_aux_cfg, 0, sizeof(s_aux_cfg));
+    s_func_mutex = (SemaphoreHandle_t)1;
+    mock_aux_save_ret = 0;
+    TEST_ASSERT_TRUE(web_func_sync_outputs_from_active_project());
+    TEST_ASSERT_EQUAL_UINT32(1, s_func_bind_count);
+    TEST_ASSERT_EQUAL_UINT8(4, s_func_bind[0].fn);
+    TEST_ASSERT_EQUAL_UINT8(3, s_func_bind[0].target_id);
+    TEST_ASSERT_EQUAL_UINT8(50, s_aux_cfg[3].level);
+    TEST_ASSERT_EQUAL_UINT8(1, s_aux_cfg[3].effect);
+
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s", "{}");
+    TEST_ASSERT_FALSE(web_func_sync_outputs_from_active_project());
+
+    memset(&mock_graph_status, 0, sizeof(mock_graph_status));
+    mock_graph_revision = 0;
+}
+
 static void test_func_var_resolve_and_logic_callback(void)
 {
     memset(s_func_map, 0, sizeof(s_func_map));
@@ -7696,6 +7808,10 @@ int main(void)
     RUN_TEST(test_func_bind_load_error_clears);
     RUN_TEST(test_func_bind_seed_factory_save_failure);
     RUN_TEST(test_web_func_init_seeds_empty_store);
+    RUN_TEST(test_project_output_mapping_applies);
+    RUN_TEST(test_project_output_mapping_requires_schema_marker);
+    RUN_TEST(test_project_output_mapping_empty_and_invalid);
+    RUN_TEST(test_output_mapping_sync_from_active_project);
     RUN_TEST(test_func_var_resolve_and_logic_callback);
     RUN_TEST(test_web_motion_changed_lock_busy);
     RUN_TEST(test_web_motion_changed_epoch_after_apply);

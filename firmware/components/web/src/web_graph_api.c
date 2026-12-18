@@ -257,7 +257,8 @@ esp_err_t graph_apply_post(httpd_req_t *req)
     sound_graph_prepared_t *prepared = NULL;
     esp_err_t err = sg_store_read(id, revision, &json, &len, &actual);
     if (err == ESP_OK) err = sg_parse(json, len, graph, &diag);
-    free(json);
+    /* Keep json until the mapping is applied: editor.project.editor carries
+     * the F-key/AUX outputs that belong to this project. */
     /* Reserve after preparation so validation/OOM never disturbs live audio. */
     if (err == ESP_OK) err = sound_graph_prepare(graph, id, actual, &prepared);
     bool maintenance = false, lease = false;
@@ -285,8 +286,13 @@ esp_err_t graph_apply_post(httpd_req_t *req)
         sound_graph_prime_functions(web_func_levels());
     }
     sound_graph_prepared_free(prepared); free(graph);
+    /* Apply the project's F-key/AUX mapping while maintenance still blocks
+     * concurrent binding edits; outputs are re-evaluated after the window. */
+    if (err == ESP_OK && conflict == NULL) (void)web_func_apply_project_outputs(json, len);
     if (lease) storage_access_end();
     if (maintenance) web_maintenance_end();
+    if (err == ESP_OK && conflict == NULL) web_func_reapply_outputs();
+    free(json);
     if (conflict != NULL) return graph_error(req, "409 Conflict", conflict);
     if (err != ESP_OK && diag.message[0] && err != ESP_ERR_NO_MEM && err != ESP_ERR_TIMEOUT) return graph_diagnostic_response(req, &diag, false);
     if (err != ESP_OK) return graph_result_error(req, err);
@@ -334,7 +340,7 @@ esp_err_t graph_reference_post(httpd_req_t *req)
     }
     if (err == ESP_OK) err = sg_store_read(SG_DEFAULT_PROJECT_ID, revision, &json, &json_len, &actual);
     if (err == ESP_OK) err = sg_parse(json, json_len, graph, &diag);
-    free(json);
+    /* json stays alive for the project output mapping below. */
     if (err == ESP_OK) err = sg_assets_validate(graph, &diag);
     if (err == ESP_OK) err = sound_graph_prepare(graph, SG_DEFAULT_PROJECT_ID, actual, &prepared);
     if (err == ESP_OK) err = sg_store_select(SG_DEFAULT_PROJECT_ID, actual);
@@ -343,8 +349,11 @@ esp_err_t graph_reference_post(httpd_req_t *req)
         sound_graph_prime_functions(web_func_levels());
     }
     sound_graph_prepared_free(prepared); free(graph); free(projects);
+    if (err == ESP_OK) (void)web_func_apply_project_outputs(json, json_len);
     if (lease) storage_access_end();
     if (maintenance) web_maintenance_end();
+    if (err == ESP_OK) web_func_reapply_outputs();
+    free(json);
     if (err == ESP_ERR_NOT_FOUND) return graph_error(req, "404 Not Found", "default project not installed");
     if (err != ESP_OK) {
         ESP_LOGW(TAG_GRAPH, "reference install failed: %s", esp_err_to_name(err));

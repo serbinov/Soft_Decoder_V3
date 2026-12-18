@@ -135,6 +135,14 @@ size_t web_func_bind_count_get(void);
 bool web_func_bind_at(size_t idx, func_binding_t *out);
 bool web_func_bind_add(const func_binding_t *b);
 bool web_func_bind_remove(size_t idx);
+/* Apply the F-key -> output/AUX mapping embedded in a sound-graph JSON
+ * (editor.project.editor.bindTuples/auxCfg). Returns true when the project
+ * carried at least one of those arrays. */
+bool web_func_apply_project_outputs(const char *json, size_t len);
+/* Same, reading the currently active project from the graph store. */
+bool web_func_sync_outputs_from_active_project(void);
+/* Re-evaluate outputs from the current bindings (after maintenance closes). */
+void web_func_reapply_outputs(void);
 void web_func_aux_snapshot(settings_aux_cfg_t out[SETTINGS_AUX_COUNT]);
 typedef enum {
     WEB_AUX_UPDATE_OK = 0,

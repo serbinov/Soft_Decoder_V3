@@ -1,4 +1,4 @@
-﻿const assert = require('node:assert/strict');
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -1253,6 +1253,102 @@ test('27r. A seeded locomotive_default is shown as the active reference, not a p
     'no duplicate row for the built-in id');
 });
 
+
+test('27r2. An active reference scheme keeps live highlighting valid', async t => {
+  const { api } = createEditorFixture(t, { fetch: async url => {
+    if (url.startsWith('/api/sound/graph/state')) {
+      return { ok: true, active: true, id: 'locomotive_default', revision: 4, states: [], outputs: 0, logic: 0, functions: 0 };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    return { ok: true };
+  } });
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  assert.equal(api.stateProbe().referenceMode, true, 'reference mode is active');
+  assert.equal(api.liveMappingFresh(), true, 'the built-in reference matches the active default graph');
+});
+
+
+test('27r3. Opening the editor on the active reference restores its output mapping', async t => {
+  const calls = [];
+  const { api } = createEditorFixture(t, { fetch: async (url, init) => {
+    calls.push(url);
+    if (url.startsWith('/api/sound/graph/state')) {
+      return { ok: true, active: true, id: 'locomotive_default', revision: 4, states: [], outputs: 0, logic: 0, functions: 0 };
+    }
+    if (url.startsWith('/api/func-map')) return init && init.method === 'POST' ? { ok: true } : { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return init && init.method === 'POST' ? { ok: true } : { ok: true, aux: [] };
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    return { ok: true };
+  } });
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  for (let i = 0; i < 200; i++) {
+    if (calls.some(u => u.includes('/api/func-map?bind=1') && u.includes('fn=3'))) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(calls.some(u => u.includes('/api/func-map?bind=1') && u.includes('fn=3') && u.includes('type=1') && u.includes('id=2')),
+    'the active reference writes F3 -> AUX1');
+});
+
+test('27q2. Cloning the active reference takes over the device and writes outputs', async t => {
+  const saves = [], applies = [], binds = [];
+  let activeId = 'locomotive_default';
+  let activeRevision = 4;
+  const { api, dom } = createEditorFixture(t, { fetch: async url => {
+    if (url.startsWith('/api/sound/graph/state')) {
+      return { ok: true, active: true, id: activeId, revision: activeRevision, states: [], outputs: 0, logic: 0, functions: 0 };
+    }
+    if (url.startsWith('/api/sound/graph/projects')) {
+      return { ok: true, projects: saves.map((s, i) => ({ id: s.id, name: s.name, revision: i + 1 })) };
+    }
+    if (url.startsWith('/api/sound/graph/save')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id');
+      saves.push({ id, name: 'Clone' });
+      return { ok: true, revision: 1 };
+    }
+    if (url.startsWith('/api/sound/graph/apply')) {
+      applies.push(url);
+      const u = new URL(url, 'http://preview');
+      activeId = u.searchParams.get('id');
+      activeRevision = Number(u.searchParams.get('revision')) || 1;
+      return { ok: true };
+    }
+    if (url.startsWith('/api/func-map?bind=1')) { binds.push(url); return { ok: true }; }
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/sound/graph/asset')) {
+      return { ok: true, asset: { file: 'x.wav', size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    return { ok: true };
+  } });
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  assert.equal(api.stateProbe().referenceMode, true, 'device runs the reference');
+
+  dom.getEl('b_saved_projects').dispatchEvent({ type: 'click', stopPropagation() {} });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  dom.getEl('saved_projects_panel').children[0].children[2].onclick({ stopPropagation() {} });
+  for (let i = 0; i < 100 && !dom.getEl('clone_project_dialog').children.length; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  dom.getEl('clone_project_name').value = 'Мой клон';
+  dom.getEl('clone_project_create').onclick();
+  for (let i = 0; i < 500; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (saves.length && !api.stateProbe().busy && !dom.getEl('b_save').textContent.endsWith('*') && applies.length) break;
+  }
+  assert.equal(saves.length, 1, 'the clone is saved');
+  assert.equal(applies.length, 1, 'the clone becomes the active scheme');
+  assert.equal(api.stateProbe().activeProjectId, saves[0].id, 'the active project moved to the clone');
+  assert.equal(api.stateProbe().referenceMode, false);
+  assert.ok(binds.length > 0, 'the clone output mapping is written to the device');
+});
+
 test('27s. Saved projects have a trash control and can be deleted; the reference cannot', async t => {
   let projects = [{ id: 'saved1', name: 'Saved', revision: 1 }];
   const calls = [];
@@ -1553,7 +1649,26 @@ test('29c. Built-in default scheme blob matches the compiled default project', t
   assert.equal(blob, JSON.stringify(wire), 'regenerate firmware/main/data/default_scheme.json');
   assert.ok(blob.includes('"assets":[]'), 'seed blob keeps an empty asset manifest');
   assert.equal(JSON.parse(blob).id, 'locomotive_default');
+  const embedded = JSON.parse(blob).editor.project.editor;
+  assert.equal(embedded.outputMapVersion, 1, 'embedded output mapping is schema-stamped');
+  assert.ok(embedded.bindTuples.includes('3:1:2:0:0:0:0:0:0:0'), 'F3 drives AUX1 in the seed mapping');
+  assert.ok(embedded.auxCfg.includes('2:100:0'), 'AUX1 level is embedded');
   assert.ok(Buffer.byteLength(blob) <= 131072, 'seed blob fits SG_MAX_JSON');
+});
+
+
+test('29d. Output mapping is always derived from Mixes, even in scheme view', t => {
+  const { api } = createEditorFixture(t);
+  const mixBindings = api.desiredBindings();
+  const mixAux = api.auxConfigs();
+  assert.ok(mixBindings.some(b => b.fn === 3 && b.type === 1 && b.id === 2), 'F3 drives AUX1 in the default mix');
+  api.switchMode('scheme');
+  assert.equal(api.desiredBindings().length, mixBindings.length, 'scheme view does not empty the binding list');
+  assert.deepEqual(api.desiredBindings(), mixBindings, 'bindings come from the Mixes graph');
+  assert.deepEqual(api.auxConfigs(), mixAux, 'AUX config comes from the Mixes graph');
+  const embedded = api.compile().payload.editor.project.editor;
+  assert.deepEqual(embedded.bindTuples, mixBindings.map(b => [b.fn, b.type, b.id, b.dir | 0, b.state | 0, b.flags | 0, b.short | 0, b.short_ms | 0, b.min_ms | 0, b.fade_ms | 0].join(':')),
+    'the embedded mapping is computed in Mixes view');
 });
 
 test('30. Switching the editor language re-localizes built-in project, scheme and block names', t => {

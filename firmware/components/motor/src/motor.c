@@ -969,7 +969,10 @@ static void motor_tick(void)
          * Sample only every ~200 ms for the UI; the 2 ms coast then costs 1%
          * of the duty instead of biasing the crawl threshold. */
         uint32_t sample_div = 20U;
-        bool due = (++s_bemf_sample_div % sample_div) == 0U || !s_bemf_valid;
+        /* Keep the documented ~200 ms cadence even while the motor is stalled:
+         * forcing a window on every tick whenever BEMF is invalid coasts 2-20 %
+         * of the PWM away exactly at the crawl threshold being measured. */
+        bool due = (++s_bemf_sample_div % sample_div) == 0U;
         /* The bench test uses the same packet fallback, otherwise a requested
          * duty below the 20 kHz floor would look like a dead button. */
         uint32_t test_out = duty;

@@ -956,6 +956,7 @@ Host tests: `test/run_tests.ps1` green, `test/coverage.ps1` first-party 100 %.
 Новые — сверху.
 
 <!-- AUTO-LOG -->
+- 2026-12-18 (v0.33) — fix: restore project output mapping and live highlighting
 - 2026-11-25 (v0.33) — feat(web): modal export progress and scheme-only sound export
 - 2026-11-25 (v0.32) — release: drop historical v0.29-v0.31 binaries
 - 2026-11-25 (v0.32) — test: raise host coverage to 91% with branch/error-path tests

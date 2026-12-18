@@ -92,6 +92,9 @@ esp_err_t motor_get(httpd_req_t *req)
         rail_track_mv += rail_offset_mv;
     }
 
+    /* dutyAvg is the effective applied average from motor_bemf_diag(): the
+     * last ~1 s of driven duty including BEMF coast windows and low-duty
+     * packet gating, not the nominally requested value. */
     char json[1120];
     int n = snprintf(json, sizeof(json),
         "{\"ok\":true,\"speed\":%u,\"forward\":%s,"
@@ -206,6 +209,21 @@ esp_err_t motor_duty_post(httpd_req_t *req)
     if (ms < 100U) ms = 100U;
     if (ms > MOTOR_TEST_MAX_MS) ms = MOTOR_TEST_MAX_MS;
 
+    /* The control mutex is an admission lock, not a lease held for the whole
+     * motion: keeping it for the up-to-5 s test would stall every other HTTP
+     * mutation (speed, CV writes, OTA maintenance) and is unnecessary. The
+     * bench test is arbitrated in the motor layer instead:
+     *  - motor_is_moving() is true while the test drives, so stopped-motor
+     *    gates (sensitive CV writes, BEMF wave capture/coast diagnostics)
+     *    reject conflicting writes;
+     *  - this endpoint may refresh/replace its own active test (the wizard
+     *    re-arms it every 2 s and on every slider move);
+     *  - /api/motor speed, emergency stop, control-source switch, inhibit and
+     *    maintenance reserve all cancel the test;
+     *  - calibration admission is rejected while a test owns the bridge;
+     *  - motor_test_duty() bounds the lease to MOTOR_TEST_MAX_MS (5 s).
+     * The mutex keeps the admission checks below atomic with maintenance and
+     * control-source transitions. */
     if (!web_control_take(pdMS_TO_TICKS(100)))
         return send_json(req, "{\"ok\":false,\"error\":\"control busy\"}");
     if (!web_actuation_ready() || web_maintenance_active() || web_cfg()->control_source == 0) {
@@ -213,8 +231,17 @@ esp_err_t motor_duty_post(httpd_req_t *req)
         return send_json(req, "{\"ok\":false,\"error\":\"control unavailable\"}");
     }
     if (motor_is_moving()) {
-        web_control_give();
-        return send_json(req, "{\"ok\":false,\"error\":\"motor moving\"}");
+        /* A running bench test is reported as moving too, but this endpoint
+         * may refresh or replace it. Real motion (target/applied speed) or
+         * any other owner is still rejected. */
+        uint8_t target = 0U, applied = 0U;
+        motor_get_status(&target, NULL);
+        motor_get_applied_speed(&applied, NULL);
+        bool test_active = motor_test_info(NULL, NULL, NULL);
+        if (target != 0U || applied != 0U || !test_active) {
+            web_control_give();
+            return send_json(req, "{\"ok\":false,\"error\":\"motor moving\"}");
+        }
     }
     esp_err_t err = motor_test_duty(duty, forward, ms);
     web_control_give();

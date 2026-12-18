@@ -135,9 +135,12 @@ size_t web_func_bind_count_get(void);
 bool web_func_bind_at(size_t idx, func_binding_t *out);
 bool web_func_bind_add(const func_binding_t *b);
 bool web_func_bind_remove(size_t idx);
-/* Apply the F-key -> output/AUX mapping embedded in a sound-graph JSON
- * (editor.project.editor.bindTuples/auxCfg). Returns true when the project
- * carried at least one of those arrays. */
+/* Validate the F-key -> output/AUX mapping embedded in a sound-graph JSON
+ * without applying it. Returns false only for malformed metadata; an old
+ * project without the mapping marker is valid with *has_mapping=false. */
+bool web_func_project_outputs_valid(const char *json, size_t len, bool *has_mapping);
+/* Apply the mapping from a sound-graph JSON. Returns true when the project
+ * carried at least one of bindTuples/auxCfg and it was applied. */
 bool web_func_apply_project_outputs(const char *json, size_t len);
 /* Same, reading the currently active project from the graph store. */
 bool web_func_sync_outputs_from_active_project(void);

@@ -380,8 +380,18 @@ esp_err_t sg_store_select(const char *id, uint32_t revision)
     if (!sg_id_valid(id) || !revision) { return ESP_ERR_INVALID_ARG; }
     esp_err_t err = enter();
     if (err != ESP_OK) { return err; }
-    char *json = NULL; size_t len; uint32_t actual;
+    char *json = NULL; size_t len = 0; uint32_t actual = 0;
     err = read_locked(id, revision, &json, &len, &actual);
+    /* Drafts stay readable for the editor, but only a fully valid revision
+     * may be selected for boot/apply. */
+    if (err == ESP_OK) {
+        sg_graph_t *graph = malloc(sizeof(*graph));
+        if (!graph) { err = ESP_ERR_NO_MEM; }
+        else {
+            err = sg_parse(json, len, graph, NULL);
+            free(graph);
+        }
+    }
     free(json);
     if (err == ESP_OK) {
         char record[96];
@@ -469,11 +479,15 @@ esp_err_t sg_store_seed_default(const char *id, const char *json, size_t len,
             for (size_t i = 0; i < count; ++i) {
                 if (strcmp(items[i].id, id)) { continue; }
                 uint32_t latest = items[i].revision;
-                free(items);
+                free(items); items = NULL;
                 if (!latest) { return ESP_FAIL; }
                 err = sg_store_select(id, latest);
-                if (err == ESP_OK) { *revision = latest; }
-                return err;
+                if (err == ESP_OK) { *revision = latest; return ESP_OK; }
+                if (err != ESP_ERR_INVALID_ARG) { return err; }
+                /* The newest revision is an editor draft and cannot be
+                 * selected; fall through and install the built-in project. */
+                err = ESP_OK;
+                break;
             }
         }
         free(items);
@@ -573,6 +587,31 @@ esp_err_t sg_store_seed_default(const char *id, const char *json, size_t len,
     return err;
 }
 
+/* Classify one graphs/ directory entry as a file of project `id`. Mirrors
+ * the set sg_store_delete() has always removed: .latest, numeric revision
+ * files (.json/.commit/.json.tmp/.commit.tmp) and bare legacy suffix files. */
+static bool project_entry(const char *id, const char *name, bool *is_latest,
+                          uint32_t *rev, const char **ext)
+{
+    size_t n = strlen(id);
+    if (strncmp(name, id, n) || name[n] != '.') { return false; }
+    const char *suffix = name + n + 1;
+    *is_latest = false; *rev = 0; *ext = NULL;
+    if (!strcmp(suffix, "latest")) { *is_latest = true; return true; }
+    if (!strcmp(suffix, "json") || !strcmp(suffix, "commit") ||
+        !strcmp(suffix, "json.tmp") || !strcmp(suffix, "commit.tmp")) {
+        *ext = suffix; return true;
+    }
+    char *end = NULL; errno = 0;
+    unsigned long value = strtoul(suffix, &end, 10);
+    if (errno || !end || (strcmp(end, ".json") && strcmp(end, ".commit") &&
+                          strcmp(end, ".json.tmp") && strcmp(end, ".commit.tmp"))) {
+        return false;
+    }
+    *rev = (uint32_t)value; *ext = end;
+    return true;
+}
+
 esp_err_t sg_store_delete(const char *id, bool *was_selected)
 {
     if (was_selected) *was_selected = false;
@@ -582,6 +621,7 @@ esp_err_t sg_store_delete(const char *id, bool *was_selected)
 
     char path[SG_PATH_CAP], selection[96];
     bool selected = false;
+    uint32_t selected_rev = 0;
     err = path_make(path, "selection", 0, NULL);
     if (err == ESP_OK) err = record_read(path, selection, sizeof(selection));
     if (err == ESP_ERR_NOT_FOUND) {
@@ -593,44 +633,78 @@ esp_err_t sg_store_delete(const char *id, bool *was_selected)
             err = ESP_FAIL;
         } else {
             selected = !strcmp(project, id);
+            if (selected) { selected_rev = (uint32_t)rev; }
         }
     }
     /* Switch selection away before deleting so a failure cannot leave boot
-     * pointing at a missing project. */
-    if (err == ESP_OK && selected) err = selection_write("legacy\n");
+     * pointing at a missing project. Keep the original record so it can be
+     * restored if a later unlink fails. */
+    bool selection_switched = false;
+    if (err == ESP_OK && selected) {
+        err = selection_write("legacy\n");
+        selection_switched = err == ESP_OK;
+    }
 
+    /* Delete in stages so a failure leaves the best recovery point: other
+     * revisions, then the .latest revision, then the selected revision, and
+     * .latest itself last. Restoring the captured selection therefore still
+     * points at a readable revision, and the project stays listed until the
+     * selected revision itself is touched. */
+    uint32_t latest_rev = 0, latest_len = 0, latest_crc = 0;
+    bool have_latest = err == ESP_OK &&
+        latest_read(id, &latest_rev, &latest_len, &latest_crc) == ESP_OK;
     char graphs[SG_PATH_CAP];
     if (err == ESP_OK) err = path_make(graphs, "", 0, NULL);
-    DIR *dir = err == ESP_OK ? opendir(graphs) : NULL;
-    if (err == ESP_OK && !dir) err = errno == ENOENT ? ESP_OK : ESP_FAIL;
-    if (dir != NULL) {
+    for (unsigned pass = 0; pass < 4U && err == ESP_OK; ++pass) {
+        DIR *dir = opendir(graphs);
+        if (!dir) {
+            err = errno == ENOENT ? ESP_OK : ESP_FAIL;
+            break;
+        }
         size_t entries = 0;
         struct dirent *entry;
         while ((entry = readdir(dir)) != NULL) {
             if (++entries > SG_STORE_MAX_ENTRIES) { err = ESP_ERR_INVALID_SIZE; break; }
-            size_t n = strlen(id);
-            if (strncmp(entry->d_name, id, n) || entry->d_name[n] != '.') continue;
-            const char *suffix = entry->d_name + n + 1;
-            if (strcmp(suffix, "latest") && strcmp(suffix, "json") &&
-                strcmp(suffix, "commit") && strcmp(suffix, "json.tmp") &&
-                strcmp(suffix, "commit.tmp")) {
-                char *end = NULL; errno = 0;
-                (void)strtoul(suffix, &end, 10);
-                if (errno || !end || (strcmp(end, ".json") && strcmp(end, ".commit") &&
-                                      strcmp(end, ".json.tmp") && strcmp(end, ".commit.tmp"))) {
-                    continue;
-                }
-            }
+            bool is_latest = false; uint32_t rev = 0; const char *ext = NULL;
+            if (!project_entry(id, entry->d_name, &is_latest, &rev, &ext)) continue;
+            bool plain = !is_latest &&
+                ext != NULL && (!strcmp(ext, ".json") || !strcmp(ext, ".commit"));
+            bool in_latest = plain && have_latest && rev == latest_rev;
+            bool in_selected = plain && selected && rev == selected_rev;
+            bool remove_now;
+            if (pass == 0U) remove_now = !is_latest && !in_latest && !in_selected;
+            else if (pass == 1U) remove_now = !is_latest && in_latest && !in_selected;
+            else if (pass == 2U) remove_now = !is_latest && in_selected;
+            else remove_now = is_latest;
+            if (!remove_now) continue;
             size_t glen = strlen(graphs), nlen = strlen(entry->d_name);
-            if (glen + nlen >= sizeof(path)) { err = ESP_FAIL; continue; }
+            if (glen + nlen >= sizeof(path)) { err = ESP_FAIL; break; }
             char victim[SG_PATH_CAP];
             memcpy(victim, graphs, glen);
             memcpy(victim + glen, entry->d_name, nlen + 1U);
-            if (remove(victim) != 0 && errno != ENOENT) err = ESP_FAIL;
+            if (remove(victim) != 0 && errno != ENOENT) { err = ESP_FAIL; break; }
         }
-        closedir(dir);
+        if (closedir(dir) != 0 && err == ESP_OK) { err = ESP_FAIL; }
     }
-    if (was_selected) *was_selected = selected;
+
+    if (err != ESP_OK && selection_switched) {
+        /* Restore the captured selection only while its revision is still
+         * readable. If deletion already damaged that revision, keeping legacy
+         * is safer than pointing boot at a missing graph. */
+        bool restorable = true;
+        if (selected) {
+            char *json = NULL; size_t len = 0; uint32_t actual = 0;
+            esp_err_t read_err = read_locked(id, selected_rev, &json, &len, &actual);
+            free(json);
+            restorable = read_err == ESP_OK;
+        }
+        if (restorable && selection_write(selection) == ESP_OK) {
+            selection_switched = false;
+        }
+    }
+    /* Report whether the selection was left switched to legacy, so a caller
+     * that treats the error path separately never deactivates by accident. */
+    if (was_selected) *was_selected = selection_switched;
     leave();
     return err;
 }
@@ -704,7 +778,9 @@ esp_err_t sg_store_list(sg_store_descriptor_t *out, size_t cap, size_t *count)
         if ((bytes += len) > SG_SCAN_BYTES) { free(json); err = ESP_ERR_INVALID_SIZE; break; }
         sg_graph_t *graph = malloc(sizeof(*graph));
         if (!graph) { free(json); err = ESP_ERR_NO_MEM; break; }
-        err = sg_parse(json, len, graph, NULL);
+        /* A semantically invalid editor draft is still a saved project: list
+         * it so it stays visible and reopenable. Boot/apply validate again. */
+        err = sg_parse_draft(json, len, graph, NULL);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Skipping project '%s' with invalid JSON (error %d)", id, (int)err);
             free(graph); free(json); err = ESP_OK;
@@ -859,7 +935,9 @@ static esp_err_t json_uses_file(const char *id, const char *json, size_t len,
 {
     sg_graph_t *graph = malloc(sizeof(*graph));
     if (!graph) return ESP_ERR_NO_MEM;
-    esp_err_t err = sg_parse(json, len, graph, NULL);
+    /* A draft is not appliable, but its files still exist on disk; scanning
+     * it must not fail an asset replacement or library deletion. */
+    esp_err_t err = sg_parse_draft(json, len, graph, NULL);
     if (err == ESP_OK && strcmp(graph->id, id)) err = ESP_FAIL;
     if (err == ESP_OK) {
         *found = *found || sg_file_used(graph, file);

@@ -36,11 +36,30 @@ static const char *TAG = "motor";
 #define LEDC_TIMER   LEDC_TIMER_0
 #define LEDC_MAX     1023U
 /* The DRV8870 ignores input pulses shorter than ~4 us. At 20 kHz that is 8 %
- * (82/1023); below it the 10 ms tick emits packets of MOTOR_PACKET_DUTY whose
+ * (82/1023 = 4.01 us); the observed turn-on threshold is ~8.1 % (83/1023 =
+ * 4.06 us). Below it the 10 ms tick emits packets of MOTOR_PACKET_DUTY whose
  * density matches the requested average, so 5.9 % still turns the motor
- * without changing the carrier frequency. */
+ * without changing the carrier frequency.
+ *
+ * Risk note (deliberately unchanged): 84/1023 is a 4.10 us pulse, only about
+ * one to two 49 ns LEDC codes above the observed turn-on threshold and the
+ * ~4 us DRV8870 input filter. Raising it (e.g. to 96/1023 = 4.7 us) would add
+ * margin but also increases the 100 Hz burst amplitude (torque/current kick),
+ * moves the continuous/packet boundary and changes the verified crawl
+ * behaviour. That cannot be validated without a bench (rail/temperature
+ * sweep, IN1/IN2 pulse scope, low-speed current/EMI). Keep 84 until measured;
+ * the value and its margin are pinned by test_packet_duty_margin_is_pinned
+ * and the compile-time guard below. */
 #define MOTOR_PACKET_DUTY 84U
 #define MOTOR_TICK_MS 10
+#define MOTOR_TICK_US ((uint32_t)MOTOR_TICK_MS * 1000U)
+/* Rolling window for the effective applied-duty diagnostic: 100 ticks = 1 s,
+ * long enough to average the 200 ms bench-test and runtime BEMF sample windows
+ * without aliasing the UI poll. */
+#define DUTY_AVG_WINDOW_TICKS 100U
+#if ((MOTOR_PACKET_DUTY * (1000000000 / LEDC_FREQ_HZ)) / LEDC_MAX) < 4050
+#error "MOTOR_PACKET_DUTY is below the DRV8870 input-filter margin; re-validate on the bench"
+#endif
 /* BEMF is sampled once every few ticks. A long PWM-off settle (up to 5 ms)
  * costs the same average duty loss as a 1 ms window every tick, but samples
  * the rotor voltage after the inductive flyback has decayed. The PID keeps
@@ -61,6 +80,10 @@ static const char *TAG = "motor";
  * speed curve; a missing, noisy or stuck sensor only disables the correction,
  * it must never coast the motor. */
 #define BEMF_SETTLE_US         1000U
+/* Upper bound on a measured coast window used for duty telemetry (configured
+ * settle maximum + ADC/processing allowance). Keeps a preempted tick from
+ * poisoning the rolling average for many seconds. */
+#define BEMF_COAST_MAX_US      (SETTINGS_BEMF_WINDOW_MAX_US + 10000U)
 #define BEMF_CEILING           0.90f
 #define BEMF_MIN_DIV           64U
 #define BEMF_MIN_MV            8U
@@ -164,9 +187,21 @@ static int64_t s_test_deadline_us;
 static uint32_t s_kick_duty;
 static uint8_t s_kick_left;
 static uint32_t s_last_duty;
-static uint32_t s_last_duty_avg;
+/* Requested average duty before packet gating. Feeds only the BEMF
+ * plausibility envelope; the coast-reduced effective average below must never
+ * be used there or valid samples get rejected and the PID destabilizes. */
+static uint32_t s_last_duty_req;
 static uint16_t s_low_packet_acc;
 static bool s_low_packet_active;
+/* Effective applied-duty rolling average (1 s window), weighted by bridge
+ * on-time; reported as motor_bemf_diag_t.duty_avg. */
+static uint32_t s_duty_avg_ring[DUTY_AVG_WINDOW_TICKS];
+static uint32_t s_duty_avg_sum;
+static uint32_t s_duty_avg_out;
+static uint32_t s_duty_coast_debt_us;
+static uint16_t s_duty_avg_count;
+static uint16_t s_duty_avg_pos;
+static uint32_t s_last_sample_coast_us;
 
 static uint8_t s_tick_cv[SETTINGS_CV_COUNT + 1];
 static bool s_tick_cv_active;
@@ -398,6 +433,67 @@ static void bemf_reset_tracking(void)
     s_last_target = 0.0f;
 }
 
+/* ---- applied-duty telemetry ------------------------------------------ */
+
+/* Drop the bench-test reservation, the low-duty packet state and the rolling
+ * applied-duty average. Callers must hold s_output_mux. */
+static void IRAM_ATTR drive_telemetry_reset_locked(void)
+{
+    s_low_packet_acc = 0U;
+    s_low_packet_active = false;
+    s_last_duty_req = 0U;
+    s_last_sample_coast_us = 0U;
+    s_duty_avg_sum = 0U;
+    s_duty_avg_count = 0U;
+    s_duty_avg_pos = 0U;
+    s_duty_avg_out = 0U;
+    s_duty_coast_debt_us = 0U;
+}
+
+static void IRAM_ATTR test_mode_clear_locked(void)
+{
+    s_test_active = false;
+    s_test_duty = 0U;
+    s_test_deadline_us = 0;
+}
+
+/* Record one motor tick: 'duty' is the raw PWM written for the driven part of
+ * the tick (0..LEDC_MAX) and 'coast_us' the time the bridge was coasted for a
+ * BEMF sample inside it. Callers must hold s_output_mux.
+ *
+ * Why: BEMF sample windows take the bridge to coast, and below the packet
+ * threshold some ticks are deliberately zero. Reporting the requested value
+ * as the average hid both effects (e.g. a 5 ms window every 200 ms in the
+ * bench test is a real 2.5 % loss). The ring covers the last
+ * DUTY_AVG_WINDOW_TICKS ticks; the PID still uses s_last_duty_req so the
+ * plausibility envelope is not tightened by the coast. */
+static void duty_telemetry_record_locked(uint32_t duty, uint32_t coast_us)
+{
+    if (duty > LEDC_MAX) duty = LEDC_MAX;
+    uint32_t debt = s_duty_coast_debt_us + coast_us;
+    uint32_t on_us;
+    if (debt >= MOTOR_TICK_US) {
+        on_us = 0U;
+        s_duty_coast_debt_us = debt - MOTOR_TICK_US;
+    } else {
+        on_us = MOTOR_TICK_US - debt;
+        s_duty_coast_debt_us = 0U;
+    }
+    uint32_t sample = duty * on_us;
+    if (s_duty_avg_count < DUTY_AVG_WINDOW_TICKS) {
+        s_duty_avg_ring[s_duty_avg_count] = sample;
+        ++s_duty_avg_count;
+        s_duty_avg_sum += sample;
+    } else {
+        s_duty_avg_sum -= s_duty_avg_ring[s_duty_avg_pos];
+        s_duty_avg_ring[s_duty_avg_pos] = sample;
+        s_duty_avg_sum += sample;
+        s_duty_avg_pos = (uint16_t)((s_duty_avg_pos + 1U) % DUTY_AVG_WINDOW_TICKS);
+    }
+    uint32_t denom = (uint32_t)s_duty_avg_count * MOTOR_TICK_US;
+    s_duty_avg_out = (s_duty_avg_sum + denom / 2U) / denom;
+}
+
 static void control_reset(void)
 {
     s_applied_speed = 0;
@@ -406,6 +502,9 @@ static void control_reset(void)
     s_was_stopped = true;
     s_kick_left = 0;
     s_kick_duty = 0;
+    portENTER_CRITICAL(&s_output_mux);
+    drive_telemetry_reset_locked();
+    portEXIT_CRITICAL(&s_output_mux);
     bemf_reset_tracking();
 }
 
@@ -427,6 +526,8 @@ static void IRAM_ATTR bemf_cal_stop_locked(motor_bemf_cal_error_t reason, esp_er
     s_target_forward = true;
     s_applied_state = 0x100U;
     s_last_duty = 0;
+    test_mode_clear_locked();
+    drive_telemetry_reset_locked();
     pwm_write_locked(0, true);
 }
 
@@ -530,6 +631,7 @@ static bool bemf_sample_window(void)
 {
     s_bemf_sample_error = ESP_FAIL;
     s_bemf_sample_ok = false;
+    s_last_sample_coast_us = 0U;
     if (!s_bemf_adc_ready) return false;
     if (!motor_bemf_lock()) {
         s_bemf_sample_error = ESP_ERR_TIMEOUT;
@@ -545,6 +647,11 @@ static bool bemf_sample_window(void)
     if (settle_us < SETTINGS_BEMF_WINDOW_MIN_US || settle_us > settle_max) {
         settle_us = BEMF_SETTLE_US;
     }
+    /* Measure the real coast (settle + ADC conversion time) so the duty
+     * telemetry reflects what the bridge actually applied. When the platform
+     * clock does not advance during the delay (host tests), fall back to the
+     * configured settle, which is the dominant term. */
+    int64_t coast_start_us = esp_timer_get_time();
     esp_rom_delay_us(settle_us);
 
     int r1[BEMF_OVERSAMPLE_MAX] = { 0 };
@@ -575,6 +682,13 @@ static bool bemf_sample_window(void)
     portENTER_CRITICAL(&s_output_mux);
     s_sample_active = false;
     portEXIT_CRITICAL(&s_output_mux);
+
+    int64_t coast_elapsed_us = esp_timer_get_time() - coast_start_us;
+    uint32_t coast_us = coast_elapsed_us > (int64_t)settle_us
+                            ? (uint32_t)coast_elapsed_us
+                            : settle_us;
+    if (coast_us > BEMF_COAST_MAX_US) coast_us = BEMF_COAST_MAX_US;
+    s_last_sample_coast_us = coast_us;
 
     if (n < 3U) return false;
 
@@ -630,7 +744,17 @@ static void bemf_note_loss(void)
 {
     s_bemf_valid = false;
     s_bemf_valid_ticks = 0;
-    if (s_bemf_acquired && ++s_bemf_loss_ticks >= BEMF_LOSS_TICKS) {
+}
+
+/* Loss is measured in 10 ms motor ticks, not in samples. The sampling cadence
+ * follows the settle window (up to 20 ms), so counting samples would postpone
+ * the fallback to open loop for seconds on a long window. Call once per tick
+ * after the sample attempt; bemf_update() clears the counter on a valid
+ * sample. */
+static void bemf_tick_loss(void)
+{
+    if (s_bemf_acquired && !s_bemf_valid &&
+        ++s_bemf_loss_ticks >= BEMF_LOSS_TICKS) {
         s_bemf_acquired = false;
         s_pid_integral = 0.0f;
         s_pid_prev_error = 0.0f;
@@ -650,7 +774,7 @@ static void bemf_update(void)
                      s_bemf2_mv > MOTOR_BEMF_PIN_MAX_MV;
     bool plausible = !saturated && rail > 300U && mag >= bemf_floor_mv(rail) &&
                      (float)mag <= (float)rail * BEMF_CEILING &&
-                     bemf_plausible_for_duty(mag, rail, s_last_duty_avg);
+                     bemf_plausible_for_duty(mag, rail, s_last_duty_req);
     if (!plausible) {
         bemf_note_loss();
         return;
@@ -941,8 +1065,7 @@ static void motor_tick(void)
         portENTER_CRITICAL(&s_output_mux);
         if (s_inhibited || s_stop_requested ||
             (s_test_deadline_us != 0 && now >= s_test_deadline_us)) {
-            s_test_active = false;
-            s_test_duty = 0;
+            test_mode_clear_locked();
             test_stop = true;
         } else {
             duty = s_test_duty;
@@ -959,6 +1082,9 @@ static void motor_tick(void)
             s_applied_speed = 0;
             s_applied_state = 0x100U;
             s_stop_requested = true;
+            /* Expiry/inhibit must drop the low-packet accumulator and the
+             * effective-duty window, not leave them live for the next mode. */
+            drive_telemetry_reset_locked();
             portEXIT_CRITICAL(&s_output_mux);
             control_reset();
             xSemaphoreGive(s_control_mutex);
@@ -966,42 +1092,69 @@ static void motor_tick(void)
         }
 
         /* The raw-duty test is deliberately open-loop (no BEMF regulation).
-         * Sample only every ~200 ms for the UI; the 2 ms coast then costs 1%
-         * of the duty instead of biasing the crawl threshold. */
+         * Sample every ~200 ms for the UI; the configured settle window then
+         * costs settle/200 ms of the duty instead of biasing the crawl
+         * threshold. The cadence never depends on BEMF validity: a stalled
+         * motor has no valid BEMF and forcing a window every tick used to
+         * coast 2-20 % of the PWM away exactly at the crawl threshold. */
         uint32_t sample_div = 20U;
-        /* Keep the documented ~200 ms cadence even while the motor is stalled:
-         * forcing a window on every tick whenever BEMF is invalid coasts 2-20 %
-         * of the PWM away exactly at the crawl threshold being measured. */
         bool due = (++s_bemf_sample_div % sample_div) == 0U;
         /* The bench test uses the same packet fallback, otherwise a requested
-         * duty below the 20 kHz floor would look like a dead button. */
+         * duty below the 20 kHz floor would look like a dead button. Compute
+         * the next state locally and commit it only if the drive is accepted,
+         * so a concurrent stop cannot be overwritten by stale packet state. */
         uint32_t test_out = duty;
+        uint16_t packet_acc;
+        portENTER_CRITICAL(&s_output_mux);
+        packet_acc = s_low_packet_acc;
+        portEXIT_CRITICAL(&s_output_mux);
         bool test_packet = false;
         if (duty > 0U && duty < MOTOR_PACKET_DUTY) {
-            s_low_packet_acc = (uint16_t)(s_low_packet_acc + duty);
-            if (s_low_packet_acc >= MOTOR_PACKET_DUTY) {
-                s_low_packet_acc = (uint16_t)(s_low_packet_acc - MOTOR_PACKET_DUTY);
+            packet_acc = (uint16_t)(packet_acc + duty);
+            if (packet_acc >= MOTOR_PACKET_DUTY) {
+                packet_acc = (uint16_t)(packet_acc - MOTOR_PACKET_DUTY);
                 test_out = MOTOR_PACKET_DUTY;
             } else {
                 test_out = 0U;
             }
             test_packet = true;
         } else {
-            s_low_packet_acc = 0U;
+            packet_acc = 0U;
         }
-        s_low_packet_active = test_packet;
-        s_last_duty_avg = duty;
+        portENTER_CRITICAL(&s_output_mux);
+        s_last_duty_req = duty;
         s_last_duty = test_out;
+        portEXIT_CRITICAL(&s_output_mux);
+
+        uint32_t coast_us = 0U;
         if (s_bemf_adc_ready && due) {
             if (bemf_sample_window()) {
                 bemf_update();
             } else {
-                s_bemf_valid = false;
-                s_bemf_valid_ticks = 0;
+                bemf_note_loss();
             }
-            s_last_duty = test_out;
+            coast_us = s_last_sample_coast_us;
         }
-        (void)apply_pwm(test_out, tforward, generation);
+        bemf_tick_loss();
+
+        bool applied = apply_pwm(test_out, tforward, generation);
+        portENTER_CRITICAL(&s_output_mux);
+        if (applied && generation == s_output_generation && !s_inhibited &&
+            !s_stop_requested) {
+            s_last_duty = test_out;
+            s_last_duty_req = duty;
+            s_low_packet_acc = packet_acc;
+            s_low_packet_active = test_packet;
+            duty_telemetry_record_locked(test_out, coast_us);
+        } else {
+            /* A concurrent stop/inhibit cancelled the drive mid-tick. */
+            s_last_duty = 0U;
+            s_last_duty_req = 0U;
+            s_low_packet_acc = 0U;
+            s_low_packet_active = false;
+            duty_telemetry_record_locked(0U, coast_us);
+        }
+        portEXIT_CRITICAL(&s_output_mux);
         /* Keep the sound/UI in idle: the test is a bench drive, not motion. */
         s_applied_speed = 0;
         applied_publish(0, true);
@@ -1159,7 +1312,14 @@ static void motor_tick(void)
     if (sample_div < MOTOR_SAMPLE_DIV_MIN) sample_div = MOTOR_SAMPLE_DIV_MIN;
     if (sample_div > MOTOR_SAMPLE_DIV_MAX) sample_div = MOTOR_SAMPLE_DIV_MAX;
     bool control_sense = enabled && s_cal_valid && applied > 0U && !trim_zero;
-    bool sample_due = (++s_bemf_sample_div % sample_div) == 0U || !s_bemf_valid;
+    /* Fixed cadence, independent of BEMF validity. The old "|| !s_bemf_valid"
+     * clause sampled on every tick whenever BEMF was invalid, so a 2-20 ms
+     * settle window coasted away 20-100 % of the PWM while the rotor was
+     * stalled or crawling exactly where BEMF is usually invalid (positive
+     * feedback against starting). Loss is now declared in ticks by
+     * bemf_tick_loss(), so the fallback time no longer depends on this
+     * cadence and the coast cost stays bounded by window/(div*10 ms). */
+    bool sample_due = (++s_bemf_sample_div % sample_div) == 0U;
     /* Even when closed-loop control is off (BEMF disabled or not calibrated),
      * keep the sensor values live for the UI at a slow cadence. The coast is
      * short and infrequent, so the open-loop drive barely notices. */
@@ -1171,13 +1331,16 @@ static void motor_tick(void)
             diag_due = true;
         }
     }
+    uint32_t coast_us = 0U;
     if (!calibration && s_bemf_adc_ready && ((control_sense && sample_due) || diag_due)) {
         if (bemf_sample_window()) {
             bemf_update();
         } else {
             bemf_note_loss();
         }
+        coast_us = s_last_sample_coast_us;
     }
+    if (!calibration) bemf_tick_loss();
 
     uint32_t rail = rail_snapshot();
     bool closed = false;
@@ -1191,30 +1354,49 @@ static void motor_tick(void)
     if (applied == 0U || trim_zero) {
         bemf_reset_tracking();
         duty_final = 0U;
+        portENTER_CRITICAL(&s_output_mux);
+        drive_telemetry_reset_locked();
+        portEXIT_CRITICAL(&s_output_mux);
     }
 
     /* Below the 20 kHz driver floor the tick emits 10 ms packets of 8.2 %;
-     * the average equals the requested calibrated duty (e.g. 5.9 %). */
+     * the average equals the requested calibrated duty (e.g. 5.9 %). Compute
+     * the next accumulator locally and commit it together with the drive, so
+     * a stop that lands during the sample window is never overwritten. */
     uint32_t duty_requested = duty_final;
     bool low_packet = false;
+    uint16_t packet_acc = 0U;
     if (!calibration && !trim_zero && applied > 0U && duty_final > 0U &&
         duty_final < MOTOR_PACKET_DUTY) {
-        s_low_packet_acc = (uint16_t)(s_low_packet_acc + duty_final);
-        if (s_low_packet_acc >= MOTOR_PACKET_DUTY) {
-            s_low_packet_acc = (uint16_t)(s_low_packet_acc - MOTOR_PACKET_DUTY);
+        portENTER_CRITICAL(&s_output_mux);
+        packet_acc = (uint16_t)(s_low_packet_acc + duty_final);
+        if (packet_acc >= MOTOR_PACKET_DUTY) {
+            packet_acc = (uint16_t)(packet_acc - MOTOR_PACKET_DUTY);
             duty_final = MOTOR_PACKET_DUTY;
         } else {
             duty_final = 0U;
         }
+        portEXIT_CRITICAL(&s_output_mux);
         low_packet = true;
-    } else {
-        s_low_packet_acc = 0U;
     }
-    s_low_packet_active = low_packet;
-    s_last_duty_avg = duty_requested;
 
     if (!calibration) {
-        (void)apply_pwm(duty_final, s_applied_forward, generation);
+        bool applied_out = apply_pwm(duty_final, s_applied_forward, generation);
+        portENTER_CRITICAL(&s_output_mux);
+        if (applied_out && generation == s_output_generation && !s_inhibited &&
+            !s_stop_requested && !s_cal_cancelled) {
+            s_low_packet_acc = packet_acc;
+            s_low_packet_active = low_packet;
+            s_last_duty_req = duty_requested;
+            duty_telemetry_record_locked(duty_final, coast_us);
+        } else {
+            s_last_duty = 0U;
+            s_last_duty_req = 0U;
+            s_low_packet_acc = 0U;
+            s_low_packet_active = false;
+            duty_telemetry_record_locked(0U, coast_us);
+        }
+        portEXIT_CRITICAL(&s_output_mux);
     }
 
     if (applied == 0U) {
@@ -1361,6 +1543,10 @@ esp_err_t motor_init(void)
     s_cal_config_busy = false;
     s_cal_drive_active = false;
     s_cal_drive_deadline_us = 0;
+    portENTER_CRITICAL(&s_output_mux);
+    test_mode_clear_locked();
+    drive_telemetry_reset_locked();
+    portEXIT_CRITICAL(&s_output_mux);
     s_cal_result = MOTOR_BEMF_CAL_IDLE;
     s_cal_reason = MOTOR_BEMF_CAL_ERR_NONE;
     s_cal_error_code = ESP_OK;
@@ -1391,8 +1577,10 @@ esp_err_t motor_set_speed(uint8_t speed128, bool forward)
 
     portENTER_CRITICAL(&s_output_mux);
     if (s_test_active) {
-        s_test_active = false;
-        s_test_duty = 0;
+        /* A real speed command supersedes the bench test. */
+        test_mode_clear_locked();
+        drive_telemetry_reset_locked();
+        s_bemf_reset_requested = true;
     }
     if (speed128 == 0U && s_cal_active) {
         bemf_cal_stop_locked(MOTOR_BEMF_CAL_ERR_NONE, ESP_OK);
@@ -1429,8 +1617,7 @@ void IRAM_ATTR motor_emergency_stop(void)
 {
     portENTER_CRITICAL(&s_output_mux);
     bemf_cal_stop_locked(MOTOR_BEMF_CAL_ERR_NONE, ESP_OK);
-    s_test_active = false;
-    s_test_duty = 0;
+    test_mode_clear_locked();
     ++s_output_generation;
     s_stop_requested = true;
     s_cal_cancelled = true;
@@ -1439,6 +1626,7 @@ void IRAM_ATTR motor_emergency_stop(void)
     s_target_forward = true;
     s_applied_state = 0x100U;
     s_last_duty = 0;
+    drive_telemetry_reset_locked();
     portEXIT_CRITICAL(&s_output_mux);
 }
 
@@ -1462,8 +1650,7 @@ esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited
     s_inhibited = s_inhibit_reasons != 0U;
     if (inhibited) {
         bemf_cal_stop_locked(MOTOR_BEMF_CAL_ERR_NONE, ESP_OK);
-        s_test_active = false;
-        s_test_duty = 0;
+        test_mode_clear_locked();
         ++s_output_generation;
         s_stop_requested = true;
         s_cal_cancelled = true;
@@ -1471,6 +1658,7 @@ esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited
         s_target_forward = true;
         s_applied_state = 0x100U;
         s_last_duty = 0;
+        drive_telemetry_reset_locked();
         pwm_write_locked(0, true);
     }
     portEXIT_CRITICAL(&s_output_mux);
@@ -1514,11 +1702,16 @@ void motor_get_applied_speed(uint8_t *out_speed128, bool *out_forward)
 
 bool motor_is_moving(void)
 {
+    /* A bench test drives the bridge even though target/applied speed stay 0
+     * (the test is not a speed command and keeps sound/UI idle). Report it as
+     * moving so stopped-motor gates reject conflicting writes; the bench
+     * endpoint itself explicitly allows replacing its own active test. */
     portENTER_CRITICAL(&s_output_mux);
     uint8_t target = s_target_speed;
     uint8_t applied = s_applied_speed;
+    bool test_active = s_test_active;
     portEXIT_CRITICAL(&s_output_mux);
-    return target != 0U || applied != 0U;
+    return target != 0U || applied != 0U || test_active;
 }
 
 esp_err_t motor_test_duty(uint16_t duty, bool forward, uint32_t duration_ms)
@@ -1534,10 +1727,12 @@ esp_err_t motor_test_duty(uint16_t duty, bool forward, uint32_t duration_ms)
     if (s_inhibited || s_cal_active || s_bemf_check_active || s_sample_active) {
         err = ESP_ERR_INVALID_STATE;
     } else if (duty == 0U) {
-        s_test_active = false;
-        s_test_duty = 0;
+        test_mode_clear_locked();
+        s_target_speed = 0U;
+        s_target_forward = true;
         s_stop_requested = true;
         ++s_output_generation;
+        drive_telemetry_reset_locked();
     } else {
         ++s_output_generation;
         s_test_active = true;
@@ -1546,9 +1741,13 @@ esp_err_t motor_test_duty(uint16_t duty, bool forward, uint32_t duration_ms)
         s_test_deadline_us = esp_timer_get_time() + (int64_t)duration_ms * 1000;
         s_target_speed = 0;
         s_target_forward = forward;
-        s_stop_requested = false;
+        /* Do NOT clear s_stop_requested here: if an e-stop/stop was queued and
+         * the motor tick has not consumed it yet, the tick still performs the
+         * control_reset() and then arms this test. Clearing it would drop a
+         * reset that no tick has processed (leaving stale BEMF/PID state). */
         s_cal_cancelled = false;
         s_bemf_reset_requested = true;
+        drive_telemetry_reset_locked();
     }
     portEXIT_CRITICAL(&s_output_mux);
     xSemaphoreGive(s_control_mutex);
@@ -2307,6 +2506,7 @@ static esp_err_t cal_admit(const motor_bemf_cal_config_t *cfg)
     s_cal_error_code = ESP_OK;
     s_cal_drive_active = false;
     s_cal_drive_deadline_us = 0;
+    drive_telemetry_reset_locked();
     portEXIT_CRITICAL(&s_output_mux);
     xSemaphoreGive(s_control_mutex);
 
@@ -2486,7 +2686,7 @@ void motor_bemf_diag(motor_bemf_diag_t *d)
     d->window_us = s_bemf_settle_us;
     d->target = (int32_t)s_last_target;
     d->low_packet = s_low_packet_active;
-    d->duty_avg = s_last_duty_avg;
+    d->duty_avg = s_duty_avg_out;
     portEXIT_CRITICAL(&s_output_mux);
     xSemaphoreGive(s_control_mutex);
 }
@@ -2522,7 +2722,7 @@ void motor_bemf_coast_read(uint16_t *b1_mv, uint16_t *b2_mv)
     uint32_t generation = s_output_generation;
     uint32_t duty = s_last_duty;
     bool forward = (s_applied_state & 0x100U) != 0U;
-    bool busy = s_cal_active || s_bemf_check_active;
+    bool busy = s_cal_active || s_bemf_check_active || s_test_active;
     portEXIT_CRITICAL(&s_output_mux);
     if (busy) {
         xSemaphoreGive(s_control_mutex);
@@ -2560,7 +2760,7 @@ esp_err_t motor_bemf_wave_capture(uint16_t step_us, uint16_t duration_ms,
     gen = s_output_generation;
     cur_duty = s_last_duty;
     fwd = (s_applied_state & 0x100U) != 0U;
-    busy = s_cal_active || s_bemf_check_active;
+    busy = s_cal_active || s_bemf_check_active || s_test_active;
     portEXIT_CRITICAL(&s_output_mux);
     if (busy) {
         xSemaphoreGive(s_control_mutex);
@@ -2634,6 +2834,7 @@ static void bemf_check_release(void)
     s_target_speed = 0;
     s_target_forward = true;
     s_applied_state = 0x100U;
+    drive_telemetry_reset_locked();
     portEXIT_CRITICAL(&s_output_mux);
 }
 

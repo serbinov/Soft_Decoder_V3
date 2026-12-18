@@ -877,6 +877,7 @@ const REFERENCE_ID="__reference__";
 const REFERENCE_PROJECT_ID="locomotive_default";
 const MAX_SAVED_PROJECTS=10;
 let activeProjectId=REFERENCE_ID,referenceMode=false,deviceReferenceActive=false;
+let statusSeq=0,statusEpoch=0,statusFirstCheckBusy=false;
 let packImportPending=null,packImportToken=0;
 let soundFiles=[],diagnostics=[],assets={},assetsReady=false,pendingApply=null,lastSavedProject=null;
 let history=[],hIndex=-1,lastSig=null;
@@ -2450,16 +2451,28 @@ async function adoptActiveDeviceProject(srvId,srvRev,opts){
   setStatus(t("st_loaded_device")+project.name);
   return true;
 }
+/* Status polls are sequenced: a /state response is applied only if it belongs
+ * to the newest refreshStatus() call and no local activate/save/delete changed
+ * the active project while the request was in flight. Without this an older
+ * poll could overwrite activeProjectId/deviceReferenceActive set by a
+ * just-finished action, and two overlapping first polls could load the active
+ * project twice. */
+function invalidateStatusRequests(){statusEpoch++;}
 async function refreshStatus(){
-  const firstCheck=!activeProjectAutoLoadDone;
+  const seq=++statusSeq,epoch=statusEpoch;
+  const current=()=>seq===statusSeq&&epoch===statusEpoch;
+  let firstCheck=false;
   try{
-    const s=await req("/api/sound/graph/state");online=true;
+    const s=await req("/api/sound/graph/state");
+    if(!current())return;
+    online=true;
     const srvRev=Number(s.revision)||0;
     const srvId=s.id||"";
     const srvActive=s.active!==false&&!!srvId&&srvRev>0;
     const isRefActive=!srvActive||srvId===REFERENCE_PROJECT_ID;
     activeProjectId=isRefActive?REFERENCE_ID:srvId;
     deviceReferenceActive=srvActive&&srvId===REFERENCE_PROJECT_ID;
+    firstCheck=!activeProjectAutoLoadDone;
     if(firstCheck){
       /* Opening the editor follows the device: load the active project. A
        * draft of the same active project is kept so unsaved edits survive a
@@ -2467,10 +2480,14 @@ async function refreshStatus(){
       if(srvActive&&!isRefActive){
         if(project.id===srvId){
           activeProjectAutoLoadDone=true;
-        }else{
+          referenceMode=false;
+        }else if(!statusFirstCheckBusy){
+          statusFirstCheckBusy=true;
           try{
             if(await adoptActiveDeviceProject(srvId,srvRev))activeProjectAutoLoadDone=true;
           }catch(e){}
+          finally{statusFirstCheckBusy=false;}
+          if(!current())return;
         }
       }else if(isRefActive){
         if(project.id!==REFERENCE_PROJECT_ID)loadDefaultProject();
@@ -2507,48 +2524,70 @@ async function refreshStatus(){
      * wrong project) after the next status poll. While the editor is dirty the
      * base revision must stay at the loaded version: advancing it would let a
      * later save silently overwrite another client's changes. */
-     if(srvId&&srvId!==REFERENCE_PROJECT_ID&&project.id===srvId){
-        if(isDirty()){
-          /* Only a newer *applied* revision means another client changed the
-             project. A lower one is our own save still waiting for apply. */
-          if(srvRev>revision){
-            revisionConflict={id:srvId,expectedRevision:revision,remoteRevision:srvRev};
-            setStatus(t("st_revision_conflict"));
-          }else revisionConflict=null;
-        }else{
-          /* `revision` is the last saved revision; /state reports the applied
-             one. After a save whose apply was rejected (motor running) the
-             applied revision is older: never regress, or the next save sends a
-             stale expectedRevision and fails with 409. */
-          revisionConflict=null;savedId=srvId;revision=Math.max(revision,srvRev);
-        }
-     }
+    if(srvId&&srvId!==REFERENCE_PROJECT_ID&&project.id===srvId){
+      if(isDirty()){
+        /* Only a newer *applied* revision means another client changed the
+           project. A lower one is our own save still waiting for apply. */
+        if(srvRev>revision){
+          revisionConflict={id:srvId,expectedRevision:revision,remoteRevision:srvRev};
+          setStatus(t("st_revision_conflict"));
+          /* A deferred apply for an older revision must not roll back a newer
+             applied revision when the motor stops. */
+          if(pendingApply&&pendingApply.id===srvId&&pendingApply.revision<=revision)pendingApply=null;
+        }else revisionConflict=null;
+      }else if(srvRev>revision){
+        /* Another client applied a newer revision while this editor copy is
+           clean. Raising `revision` to it would make the next save send that
+           revision as expectedRevision and overwrite the remote changes.
+           Surface a conflict instead: reloading or saving a copy resolves it. */
+        revisionConflict={id:srvId,expectedRevision:revision,remoteRevision:srvRev};
+        setStatus(t("st_revision_conflict"));
+        if(pendingApply&&pendingApply.id===srvId&&pendingApply.revision<=revision)pendingApply=null;
+      }else{
+        /* `revision` is the last saved revision; /state reports the applied
+           one. After a save whose apply was rejected (motor running) the
+           applied revision is older: never regress, or the next save sends a
+           stale expectedRevision and fails with 409. */
+        revisionConflict=null;savedId=srvId;revision=Math.max(revision,srvRev);
+        if(pendingApply&&pendingApply.id===srvId&&pendingApply.revision<=srvRev)pendingApply=null;
+      }
+    }
     /* A save whose apply was refused because the motor was running stays
        pending; switch it live as soon as the motor reports speed 0. */
     if(pendingApply&&!busy&&project.id===pendingApply.id&&revision===pendingApply.revision){
       try{
         const mot=await req("/api/motor");
+        if(!current())return;
         if((Number(mot.speed)||0)===0){
           await req("/api/sound/graph/apply?"+qs({id:pendingApply.id,revision:pendingApply.revision}),{method:"POST"});
+          if(!current())return;
           await applyOutputs();
+          if(!current())return;
           pendingApply=null;diagnostics=[];renderSummary();renderDiag();
           setStatus(t("st_applied"));
         }
       }catch(e){
+        if(!current())return;
         const msg=e&&e.message?String(e.message):String(e);
         if(!/motor must be stopped/i.test(msg)){
           pendingApply=null;setStatus(t("st_not_applied")+msg);
         }
       }
     }
-  }catch(e){online=false;if(firstCheck)activeProjectAutoLoadDone=true;}
+  }catch(e){
+    /* A stale failure must not flip online=false after a newer poll or a
+       finished activate/save succeeded. */
+    if(!current())return;
+    online=false;if(!activeProjectAutoLoadDone)activeProjectAutoLoadDone=true;
+  }
+  if(!current())return;
   $("on").classList.toggle("on",online);
   const statusEl=$("on_txt").parentElement;
   if(statusEl){statusEl.classList.toggle("only-dot",online);statusEl.title=online?t("connected"):t("offline");}
   $("on_txt").textContent=online?t("connected"):t("offline");
-  try{const sf=await req("/api/sound-files");soundFiles=(sf.files||[]).filter(f=>/\.wav$/i.test(f));}catch(e){soundFiles=[];}
-  try{const rb=await req("/api/func-map?view=bind");deviceBinds=rb.binds||[];}catch(e){deviceBinds=[];}
-  try{const ax=await req("/api/aux/cfg");deviceAux=ax.aux||[];}catch(e){deviceAux=[];}
+  try{const sf=await req("/api/sound-files");if(current())soundFiles=(sf.files||[]).filter(f=>/\.wav$/i.test(f));}catch(e){if(current())soundFiles=[];}
+  try{const rb=await req("/api/func-map?view=bind");if(current())deviceBinds=rb.binds||[];}catch(e){if(current())deviceBinds=[];}
+  try{const ax=await req("/api/aux/cfg");if(current())deviceAux=ax.aux||[];}catch(e){if(current())deviceAux=[];}
   refreshButtons();
 }
 async function fetchAssets(files,force,progress){
@@ -2575,6 +2614,23 @@ async function doSave(opts){
   const force=!!(opts&&opts.force),ui=!!(opts&&opts.ui),activateOpt=!!(opts&&opts.activate);
   let activate=activateOpt;
   if(busy)return;
+  /* Cloning the reference mutates the working copy before validation/save.
+   * Keep the pre-clone state so a cancelled prompt, project limit, validation
+   * error or /save failure rolls it back: otherwise the editor stays a
+   * non-reference copy and the next save skips the clone dialog (and never
+   * activates the copy). */
+  let cloneRollback=null;
+  const rollbackClone=()=>{
+    if(!cloneRollback)return false;
+    const snap=cloneRollback;cloneRollback=null;
+    project.name=snap.name;project.id=snap.id;
+    referenceMode=snap.referenceMode;savedId=snap.savedId;revision=snap.revision;
+    savedSig=snap.savedSig;revisionConflict=snap.revisionConflict;
+    knownProjectNames=new Set(snap.knownProjectNames);knownProjectCount=snap.knownProjectCount;
+    activate=snap.activate;
+    render();updateSaveButton();
+    return true;
+  };
   if(referenceMode){
     /* The reference project is immutable: saving it creates an editable
      * copy instead of writing over the reference. */
@@ -2584,6 +2640,8 @@ async function doSave(opts){
     const entered=await askCloneName(suggested);
     if(entered===null)return;
     const name=uniqueProjectName(entered,names);
+    cloneRollback={name:project.name,id:project.id,referenceMode,savedId,revision,savedSig,
+      revisionConflict,knownProjectNames:new Set(knownProjectNames),knownProjectCount,activate};
     knownProjectNames.add(normProjectName(name));
     project.name=name;
     project.id=makeProjectId(project.id||project.name||"reference");
@@ -2613,8 +2671,9 @@ async function doSave(opts){
   if(online&&project.id!==savedId){
     await loadKnownProjectNames();
     if(knownProjectCount>=MAX_SAVED_PROJECTS){
-      showProjectLimit();
       if(sb)sb.classList.remove("primary");
+      rollbackClone();
+      showProjectLimit();
       return;
     }
   }
@@ -2622,13 +2681,13 @@ async function doSave(opts){
   busy=true;refreshButtons();setStatus(t("st_saving"));
   if(ui){saveOverlayShow();await nextPaint();}
   try{project.editor.bindTuples=desiredBindings().map(bindKey);project.editor.auxChannels=auxConfigs().map(c=>c.ch);
-    if(revisionConflict&&project.id===savedId)throw new Error(t("st_revision_conflict"));
+    if(revisionConflict&&project.id===revisionConflict.id)throw new Error(t("st_revision_conflict"));
     const v=validate();const invalid=v.diagnostics.some(d=>d.severity!=="warning");
     if(invalid&&!force){diagnostics=v.diagnostics;renderDiag();throw new Error(t("err_fix_before_save"));}
     if(invalid&&force&&ui){
       diagnostics=v.diagnostics;renderDiag();
       const ok=await saveOverlayAskErrors(v.diagnostics);
-      if(!ok){saveOverlayHide();setStatus(t("st_save_cancelled"));return;}
+      if(!ok){saveOverlayHide();rollbackClone();setStatus(t("st_save_cancelled"));return;}
     }
     /* Always refresh asset metadata: after a sound-pack replacement the cached
        size/CRC would make apply fail with a stale manifest. */
@@ -2639,7 +2698,7 @@ async function doSave(opts){
     if(missing.length&&force&&ui){
       diagnostics=v.diagnostics;renderDiag();
       const ok=await saveOverlayAskErrors(v.diagnostics);
-      if(!ok){saveOverlayHide();setStatus(t("st_save_cancelled"));return;}
+      if(!ok){saveOverlayHide();rollbackClone();setStatus(t("st_save_cancelled"));return;}
     }
     v.payload.assets=v.files.map(f=>assets[f]).filter(Boolean);
     /* A manual save of a graph with errors stores a draft: it is listed and
@@ -2647,6 +2706,10 @@ async function doSave(opts){
     const draft=force&&(invalid||missing.length>0);
     const savePath="/api/sound/graph/save?"+qs({id:project.id,expectedRevision:project.id===savedId?revision:0})+(draft?"&draft=1":"");
     const r=await req(savePath,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(wirePayload(v.payload))});
+    /* The save is stored: a later apply failure must not roll the clone back.
+       Invalidate status polls started before this save so a stale /state
+       cannot undo the activation set below. */
+    cloneRollback=null;invalidateStatusRequests();
     revision=Number(r.revision)||revision;savedId=project.id;savedSig=projectSig();revisionConflict=null;knownProjectNames.add(normProjectName(project.name));updateSaveButton();
     lastSavedProject={id:project.id,revision,valid:!draft};
     if(draft){
@@ -2672,7 +2735,7 @@ async function doSave(opts){
       if(ui)saveOverlayFinish(t("st_saved_keep_active"),900);
     }
     else if(applied){
-      activeProjectId=project.id;referenceMode=false;
+      activeProjectId=project.id;referenceMode=false;deviceReferenceActive=false;
       pendingApply=null;diagnostics=warnings;renderSummary();renderDiag();
       setStatus(t("st_saved_version"));
       if(ui)saveOverlayFinish(t("st_saved_version"),700);
@@ -2695,9 +2758,10 @@ async function doSave(opts){
     }
     if($("tm_saved")&&$("tm_saved").classList.contains("open"))refreshSavedProjects();
   }catch(e){
+    const rolledBack=rollbackClone();
     const msg=e&&e.message?String(e.message):String(e);
     let overlayMsg=msg;
-    if(/Stale expectedRevision/i.test(msg)){
+    if(!rolledBack&&/Stale expectedRevision/i.test(msg)){
       revisionConflict={id:project.id,expectedRevision:revision,remoteRevision:0};
       setStatus(t("st_revision_conflict"));
       overlayMsg=t("st_revision_conflict");
@@ -2789,16 +2853,41 @@ function chooseDeviceProject(items){
   });
 }
 /* Delete one project from the decoder. Deleting the active project switches
- * the device to legacy, so the editor falls back to the built-in project. */
+ * the device to legacy, so the editor falls back to the built-in project.
+ * Deleting the project shown in the editor replaces the working copy, so a
+ * dirty editor is confirmed (and archived) first. When the device stays on
+ * another project the editor follows that project instead of claiming the
+ * reference is active. */
 async function deleteDeviceProject(id,name){
   if(!id)return false;
   if(id===REFERENCE_PROJECT_ID){setStatus(t("reference_readonly"));return false;}
   if(!confirm(t("confirm_delete_project")+(name||id)+"\u00bb?"))return false;
-  await req("/api/sound/graph/delete?id="+encodeURIComponent(id),{method:"POST"});
   const wasActive=(id===activeProjectId),wasLoaded=(id===savedId)||(id===project.id);
-  if(wasActive){loadDefaultProject();referenceMode=true;activeProjectId=REFERENCE_ID;setStatus(t("st_project_deleted_default"));}
-  else if(wasLoaded){loadDefaultProject();referenceMode=true;setStatus(t("st_project_deleted"));}
-  else setStatus(t("st_project_deleted"));
+  if((wasActive||wasLoaded)&&!confirmDiscardDirty())return false;
+  await req("/api/sound/graph/delete?id="+encodeURIComponent(id),{method:"POST"});
+  /* Any poll that started before the delete must not undo the fallback. */
+  invalidateStatusRequests();
+  if(wasActive){
+    loadDefaultProject();
+    referenceMode=true;activeProjectId=REFERENCE_ID;deviceReferenceActive=false;revisionConflict=null;
+    setStatus(t("st_project_deleted_default"));
+  }else if(wasLoaded){
+    /* The device keeps running whatever project was active before the delete.
+       Follow it (reference, legacy or another saved project) so referenceMode
+       and the shown project are derived from the actual active project. */
+    activeProjectAutoLoadDone=false;
+    try{await refreshStatus();}catch(e){}
+    if(project.id===id){
+      /* The active scheme could not be loaded back (for example it has no
+         editor copy): fall back to the built-in project, but keep
+         referenceMode tied to the actual active project. */
+      const activeIsReference=activeProjectId===REFERENCE_ID;
+      loadDefaultProject();
+      referenceMode=activeIsReference;
+      if(!activeIsReference)deviceReferenceActive=false;
+    }
+    setStatus(t("st_project_deleted"));
+  }else setStatus(t("st_project_deleted"));
   return true;
 }
 async function deviceProjectsUI(){
@@ -2826,6 +2915,8 @@ async function activateReference(){
   busy=true;refreshButtons();
   try{
     await req("/api/sound/graph/reference",{method:"POST"});
+    /* Polls started before the switch must not restore the previous project. */
+    invalidateStatusRequests();
     loadDefaultProject();
     ensureProjectTitle(project);
     diagnostics=[];renderDiag();
@@ -2847,10 +2938,13 @@ async function activateSavedProject(p){
   try{
     if(!(await adoptActiveDeviceProject(p.id,p.revision,{manual:true})))throw new Error(t("st_no_editor_copy"));
     await applyActiveProject(p.id,p.revision);
+    /* The device is now on p: drop polls started before the switch and publish
+       the new active state before writing outputs. */
+    invalidateStatusRequests();
+    referenceMode=false;activeProjectId=p.id;deviceReferenceActive=false;
     /* The output mapping is project data: write it as soon as the project
        becomes the active one, not only when it was saved from here. */
     await applyOutputs();
-    referenceMode=false;activeProjectId=p.id;deviceReferenceActive=false;
     setStatus(t("st_project_activated")+project.name);
     await refreshSavedProjects();
   }catch(e){setStatus(t("st_load_error")+e.message);}
@@ -6219,7 +6313,7 @@ loadDraft();if(!project||!(project.schemes||[]).length)project=defaultProject();
 if($("boot_skip"))$("boot_skip").onclick=()=>{preloadCancel=true;bootSkipped=true;bootDone=true;hideBootOverlay();};
 try{const raw=localStorage.getItem(PACK_IMPORT_FLAG_KEY);if(raw){const p=JSON.parse(raw);if(p&&typeof p==="object"){packImportPending={id:p.id||"",revision:Number(p.revision)||0,started:Number(p.started)||Date.now(),token:++packImportToken,polling:null};schedulePackImportPoll();}}}catch(e){}
 startBootPreload();
-  window.__blocks={buildText:buildText,buildSchemeSvg:buildSchemeSvg,exportFileBase:exportFileBase,alignBlocks:alignBlocks,fitViewport:fitViewport,zoomViewport:zoomViewport,playFile:playFile,stopPreview:stopPreview,blockDetailLines:blockDetailLines,project:()=>project,setProject:p=>{project=normalizeProject(p);render();},compile:compile,wirePayload:wirePayload,validate:validate,desiredBindings:desiredBindings,auxConfigs:auxConfigs,reverseGraphToProject:reverseGraphToProject,isReady:isReady,readyIds:()=>readyIds,testBlock:testBlock,testScheme:testScheme,openSimulator:openSimulator,closeSimulator:closeSimulator,sim:()=>sim,simStart:simStart,simStop:simStop,simTick:simTick,simPress:simPress,simReset:simReset,switchMode:switchMode,selectScheme:selectScheme,removeSchemeUI:removeSchemeUI,copySelected:copySelected,pasteClip:pasteClip,duplicateSelected:duplicateSelected,selectNode:selectNode,importOutputs:importOutputs,marqueeHits:marqueeHits,nodeHeight:nodeHeight,soundPlayTarget:soundPlayTarget,togglePlayTarget:togglePlayTarget,liveBlockIds:liveBlockIds,simActiveBlockIds:simActiveBlockIds,liveState:()=>liveState,liveMappingFresh:liveMappingFresh,adoptActiveDeviceProject:adoptActiveDeviceProject,startLivePolling:startLivePolling,liveOutputBadges:liveOutputBadges,simOutputBadges:simOutputBadges,nodeSummary:nodeSummary,refreshStatus:refreshStatus,loadDefaultProject:loadDefaultProject,importBlocksFile:importBlocksFile,projectStringLimitError:projectStringLimitError,checkPackImportCompletion:checkPackImportCompletion,deleteDeviceProject:deleteDeviceProject,shouldAdoptDefaultNoDeviceScheme:shouldAdoptDefaultNoDeviceScheme,resetAutoLoad:()=>{activeProjectAutoLoadDone=false;},setMeta:(id,rev)=>{savedId=id||"";revision=Number(rev)||0;savedSig=projectSig();revisionConflict=null;},meta:()=>({savedId,revision}),stateProbe:()=>({activeProjectId,referenceMode,online,busy,loadedId:project&&project.id,savedId,revision,dirty:isDirty(),conflict:revisionConflict,conflictRevision:revisionConflict?revisionConflict.remoteRevision:null}),preloadStatus:()=>({done:bootDone,total:bootPreloadTotal,doneFiles:bootPreloadDone,buffered:Object.keys(simBufferCache).length,overlay:bootVisible}),preload:startBootPreload};
+  window.__blocks={buildText:buildText,buildSchemeSvg:buildSchemeSvg,exportFileBase:exportFileBase,alignBlocks:alignBlocks,fitViewport:fitViewport,zoomViewport:zoomViewport,playFile:playFile,stopPreview:stopPreview,blockDetailLines:blockDetailLines,project:()=>project,setProject:p=>{project=normalizeProject(p);render();},compile:compile,wirePayload:wirePayload,validate:validate,desiredBindings:desiredBindings,auxConfigs:auxConfigs,reverseGraphToProject:reverseGraphToProject,isReady:isReady,readyIds:()=>readyIds,testBlock:testBlock,testScheme:testScheme,openSimulator:openSimulator,closeSimulator:closeSimulator,sim:()=>sim,simStart:simStart,simStop:simStop,simTick:simTick,simPress:simPress,simReset:simReset,switchMode:switchMode,selectScheme:selectScheme,removeSchemeUI:removeSchemeUI,copySelected:copySelected,pasteClip:pasteClip,duplicateSelected:duplicateSelected,selectNode:selectNode,importOutputs:importOutputs,marqueeHits:marqueeHits,nodeHeight:nodeHeight,soundPlayTarget:soundPlayTarget,togglePlayTarget:togglePlayTarget,liveBlockIds:liveBlockIds,simActiveBlockIds:simActiveBlockIds,liveState:()=>liveState,liveMappingFresh:liveMappingFresh,adoptActiveDeviceProject:adoptActiveDeviceProject,startLivePolling:startLivePolling,liveOutputBadges:liveOutputBadges,simOutputBadges:simOutputBadges,nodeSummary:nodeSummary,refreshStatus:refreshStatus,loadDefaultProject:loadDefaultProject,importBlocksFile:importBlocksFile,projectStringLimitError:projectStringLimitError,checkPackImportCompletion:checkPackImportCompletion,deleteDeviceProject:deleteDeviceProject,deleteSavedProject:deleteSavedProject,doSave:doSave,activateSavedProject:activateSavedProject,activateReference:activateReference,shouldAdoptDefaultNoDeviceScheme:shouldAdoptDefaultNoDeviceScheme,resetAutoLoad:()=>{activeProjectAutoLoadDone=false;},setMeta:(id,rev)=>{savedId=id||"";revision=Number(rev)||0;savedSig=projectSig();revisionConflict=null;},meta:()=>({savedId,revision}),stateProbe:()=>({activeProjectId,referenceMode,online,busy,loadedId:project&&project.id,savedId,revision,dirty:isDirty(),conflict:revisionConflict,conflictRevision:revisionConflict?revisionConflict.remoteRevision:null,deviceReferenceActive,knownProjectNames:[...knownProjectNames],knownProjectCount}),preloadStatus:()=>({done:bootDone,total:bootPreloadTotal,doneFiles:bootPreloadDone,buffered:Object.keys(simBufferCache).length,overlay:bootVisible}),preload:startBootPreload};
 })();
 </script>
 </body>

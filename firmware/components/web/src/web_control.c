@@ -209,7 +209,9 @@ bool web_control_motor_stopped(void)
     uint8_t target = 0, applied = 0;
     motor_get_status(&target, NULL);
     motor_get_applied_speed(&applied, NULL);
-    return target == 0U && applied == 0U;
+    /* A bench test drives the bridge while target/applied stay zero; treat it
+     * as motion so project apply cannot silently cancel it. */
+    return target == 0U && applied == 0U && !motor_test_info(NULL, NULL, NULL);
 }
 
 esp_err_t web_control_maintenance_reserve(bool stopped)

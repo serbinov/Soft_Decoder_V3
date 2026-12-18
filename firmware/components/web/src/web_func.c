@@ -30,6 +30,12 @@ static size_t s_func_bind_count;
 static settings_aux_cfg_t s_aux_cfg[SETTINGS_AUX_COUNT];
 static uint16_t s_func_last_mask[SETTINGS_FUNC_MAP_COUNT];
 static SemaphoreHandle_t s_func_mutex;
+/* Serializes read-modify-write of the binding store/NVS (bind add/remove,
+ * project mapping apply, legacy map edits). DCC only takes s_func_mutex and is
+ * never blocked by these NVS writes. */
+static SemaphoreHandle_t s_bind_mutex;
+/* Protects s_aux_cfg snapshots and updates independently of s_func_mutex. */
+static SemaphoreHandle_t s_aux_mutex;
 static bool s_func_bind_present;
 static uint16_t s_outputs_applied;
 static audio_voice_handle_t s_legacy_voice[SETTINGS_FUNC_MAP_COUNT][2];
@@ -657,9 +663,19 @@ bool web_func_map_set(uint8_t fn, uint8_t slot_a, uint8_t slot_b, uint16_t aux,
         slot_b > SETTINGS_MAX_TRACKS || web_maintenance_active() || sound_graph_active()) {
         return false;
     }
-    settings_func_map_t next[SETTINGS_FUNC_MAP_COUNT];
+    if (s_func_mutex == NULL) return false;
+    bool bind_locked = false;
+    if (s_bind_mutex != NULL) {
+        if (xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+        bind_locked = true;
+    }
+    settings_func_map_t old_map[SETTINGS_FUNC_MAP_COUNT], next[SETTINGS_FUNC_MAP_COUNT];
     func_binding_t old[FUNC_BIND_MAX], bindings[FUNC_BIND_MAX] = { { 0 } };
-    if (s_func_mutex == NULL || xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (bind_locked) xSemaphoreGive(s_bind_mutex);
+        return false;
+    }
+    memcpy(old_map, s_func_map, sizeof(old_map));
     memcpy(next, s_func_map, sizeof(next));
     memcpy(old, s_func_bind, sizeof(old));
     size_t old_n = s_func_bind_count;
@@ -670,20 +686,39 @@ bool web_func_map_set(uint8_t fn, uint8_t slot_a, uint8_t slot_b, uint16_t aux,
     next[fn].dir = dir;
     next[fn].speed = speed;
     size_t n = 0;
-    if (settings_func_bind_legacy_convert(next, SETTINGS_FUNC_MAP_COUNT, bindings, &n) != ESP_OK) return false;
+    if (settings_func_bind_legacy_convert(next, SETTINGS_FUNC_MAP_COUNT, bindings, &n) != ESP_OK) {
+        if (bind_locked) xSemaphoreGive(s_bind_mutex);
+        return false;
+    }
     for (size_t i = 0; i < old_n && n < FUNC_BIND_MAX; ++i) {
         if (old[i].used && old[i].target_type != FUNC_TARGET_OUTPUT && old[i].target_type != FUNC_TARGET_SLOT)
             bindings[n++] = old[i];
     }
-    if (settings_func_map_save(next, SETTINGS_FUNC_MAP_COUNT) != ESP_OK ||
-        settings_func_bind_save(bindings, n) != ESP_OK) return false;
-    if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    bool saved = settings_func_map_save(next, SETTINGS_FUNC_MAP_COUNT) == ESP_OK;
+    if (saved) saved = settings_func_bind_save(bindings, n) == ESP_OK;
+    if (!saved) {
+        /* Restore both NVS records; a single failed half of the pair must not
+         * leave the legacy map and the canonical bindings disagreeing. */
+        (void)settings_func_map_save(old_map, SETTINGS_FUNC_MAP_COUNT);
+        (void)settings_func_bind_save(old, old_n);
+        if (bind_locked) xSemaphoreGive(s_bind_mutex);
+        return false;
+    }
+    if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        /* NVS is new but RAM could not be published: put NVS back so the next
+         * boot does not adopt a change this call reported as failed. */
+        (void)settings_func_map_save(old_map, SETTINGS_FUNC_MAP_COUNT);
+        (void)settings_func_bind_save(old, old_n);
+        if (bind_locked) xSemaphoreGive(s_bind_mutex);
+        return false;
+    }
     memcpy(s_func_map, next, sizeof(next));
     memcpy(s_func_bind, bindings, sizeof(bindings));
     s_func_bind_count = n;
     s_func_bind_present = true;
     func_apply_output_locked(fn);
     xSemaphoreGive(s_func_mutex);
+    if (bind_locked) xSemaphoreGive(s_bind_mutex);
     {
         char auxs[48];
         char slots[24];
@@ -724,8 +759,19 @@ static esp_err_t outputs_init(void)
 
 /* Persist a candidate binding list and adopt it under the apply lock. The NVS
  * write runs outside s_func_mutex so a slow flash commit cannot stall DCC, and
- * a failed write rolls the RAM state back to the previous bindings. */
-static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
+ * a failed write rolls the RAM state and outputs back to the previous list.
+ * Caller must hold s_bind_mutex (when it exists) so the read-modify-write and
+ * the NVS commit are one serialized operation. */
+static void release_legacy_voices_locked(void)
+{
+    for (size_t f = 0; f < SETTINGS_FUNC_MAP_COUNT; ++f) {
+        audio_voice_release_owned(s_legacy_voice[f][0]);
+        audio_voice_release_owned(s_legacy_voice[f][1]);
+    }
+    memset(s_legacy_voice, 0, sizeof(s_legacy_voice));
+}
+
+static bool web_func_bind_commit_locked(func_binding_t *tmp, size_t n)
 {
     func_binding_t old[FUNC_BIND_MAX];
     size_t old_n;
@@ -745,13 +791,6 @@ static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
     s_func_bind_count = n;
     s_func_bind_present = true;
     func_apply_output_locked(0);
-    if (n == 0U) {
-        for (size_t f = 0; f < SETTINGS_FUNC_MAP_COUNT; ++f) {
-            audio_voice_release_owned(s_legacy_voice[f][0]);
-            audio_voice_release_owned(s_legacy_voice[f][1]);
-        }
-        memset(s_legacy_voice, 0, sizeof(s_legacy_voice));
-    }
     if (s_func_mutex != NULL) {
         xSemaphoreGive(s_func_mutex);
     }
@@ -781,29 +820,74 @@ static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
         }
         return false;
     }
+    /* Only now that the empty list is durable may the legacy voices go away;
+     * releasing them before a failed write would silence a rolled-back map. */
+    if (n == 0U) {
+        if (s_func_mutex == NULL) {
+            release_legacy_voices_locked();
+        } else if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE) {
+            release_legacy_voices_locked();
+            xSemaphoreGive(s_func_mutex);
+        } else {
+            ESP_LOGW(TAG_FUNC, "web_func_bind_commit: voice cleanup lock busy");
+        }
+    }
+    return true;
+}
+
+static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
+{
+    if (s_bind_mutex != NULL &&
+        xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+        ESP_LOGW(TAG_FUNC, "web_func_bind_commit: bind lock busy, not committed");
+        return false;
+    }
+    bool ok = web_func_bind_commit_locked(tmp, n);
+    if (s_bind_mutex != NULL) xSemaphoreGive(s_bind_mutex);
+    return ok;
+}
+
+static bool web_func_bind_snapshot(func_binding_t *out, size_t *count)
+{
+    if (s_func_mutex != NULL &&
+        xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+        ESP_LOGW(TAG_FUNC, "web_func_bind_snapshot: function lock busy");
+        return false;
+    }
+    memcpy(out, s_func_bind, sizeof(s_func_bind));
+    *count = s_func_bind_count;
+    if (s_func_mutex != NULL) xSemaphoreGive(s_func_mutex);
     return true;
 }
 
 bool web_func_bind_add(const func_binding_t *b)
 {
-    func_binding_t tmp[FUNC_BIND_MAX];
-    memcpy(tmp, s_func_bind, sizeof(tmp));
-    size_t n = s_func_bind_count;
-    if (settings_func_bind_add(tmp, &n, b) != ESP_OK) {
+    if (s_bind_mutex != NULL &&
+        xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
         return false;
     }
-    return web_func_bind_commit(tmp, n);
+    func_binding_t tmp[FUNC_BIND_MAX];
+    size_t n = 0;
+    bool ok = web_func_bind_snapshot(tmp, &n) &&
+              settings_func_bind_add(tmp, &n, b) == ESP_OK &&
+              web_func_bind_commit_locked(tmp, n);
+    if (s_bind_mutex != NULL) xSemaphoreGive(s_bind_mutex);
+    return ok;
 }
 
 bool web_func_bind_remove(size_t idx)
 {
-    func_binding_t tmp[FUNC_BIND_MAX];
-    memcpy(tmp, s_func_bind, sizeof(tmp));
-    size_t n = s_func_bind_count;
-    if (settings_func_bind_remove(tmp, &n, idx) != ESP_OK) {
+    if (s_bind_mutex != NULL &&
+        xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
         return false;
     }
-    return web_func_bind_commit(tmp, n);
+    func_binding_t tmp[FUNC_BIND_MAX];
+    size_t n = 0;
+    bool ok = web_func_bind_snapshot(tmp, &n) &&
+              settings_func_bind_remove(tmp, &n, idx) == ESP_OK &&
+              web_func_bind_commit_locked(tmp, n);
+    if (s_bind_mutex != NULL) xSemaphoreGive(s_bind_mutex);
+    return ok;
 }
 
 /* ---- output mapping carried by the active sound project -----------------
@@ -946,33 +1030,38 @@ static bool web_json_output_map_version(const char *json)
     return *p == ',' || *p == '}';
 }
 
-bool web_func_apply_project_outputs(const char *json, size_t len)
+/* Parse the output mapping carried by an editor-stamped project. Returns
+ * false only for malformed metadata; a project without outputMapVersion is
+ * valid but carries no mapping. */
+static bool web_parse_project_outputs(const char *json, size_t len,
+                                      func_binding_t *binds, size_t *bind_count,
+                                      bool *have_binds,
+                                      settings_aux_cfg_t *aux, bool *have_aux)
 {
-    if (json == NULL || len == 0U || !web_json_output_map_version(json)) return false;
-    func_binding_t *binds = NULL;
-    size_t bind_count = 0;
-    bool have_binds = false;
-    settings_aux_cfg_t aux[SETTINGS_AUX_COUNT];
-    memset(aux, 0, sizeof(aux));
-    bool have_aux = false;
+    *bind_count = 0;
+    *have_binds = false;
+    *have_aux = false;
+    memset(aux, 0, sizeof(*aux) * SETTINGS_AUX_COUNT);
+    if (json == NULL || len == 0U) return false;
+    if (!web_json_output_map_version(json)) return true;
 
     const char *array = web_json_array_start(json, "bindTuples");
     if (array != NULL) {
-        binds = calloc(FUNC_BIND_MAX, sizeof(*binds));
-        if (binds == NULL) return false;
         bool ok = true, done = false;
         const char *p = array + 1;
         while (!done) {
             char item[96];
             if (!web_json_next_string(&p, item, sizeof(item), &done)) { ok = false; break; }
             if (done) break;
-            if (bind_count >= FUNC_BIND_MAX || !web_bind_tuple_parse(item, &binds[bind_count])) {
+            if (*bind_count >= FUNC_BIND_MAX ||
+                !web_bind_tuple_parse(item, &binds[*bind_count])) {
                 ok = false;
                 break;
             }
-            ++bind_count;
+            ++*bind_count;
         }
-        have_binds = ok;
+        if (!ok) return false;
+        *have_binds = true;
     }
 
     array = web_json_array_start(json, "auxCfg");
@@ -988,25 +1077,71 @@ bool web_func_apply_project_outputs(const char *json, size_t len)
             aux[ch].level = level;
             aux[ch].effect = effect;
         }
-        have_aux = ok;
+        if (!ok) return false;
+        *have_aux = true;
+    }
+    return true;
+}
+
+/* Used by the graph apply/import paths before they commit a project. */
+bool web_func_project_outputs_valid(const char *json, size_t len, bool *has_mapping)
+{
+    if (has_mapping != NULL) *has_mapping = false;
+    if (json == NULL || len == 0U) return false;
+    func_binding_t *binds = calloc(FUNC_BIND_MAX, sizeof(*binds));
+    if (binds == NULL) return false;
+    settings_aux_cfg_t aux[SETTINGS_AUX_COUNT];
+    size_t bind_count = 0;
+    bool have_binds = false, have_aux = false;
+    bool ok = web_parse_project_outputs(json, len, binds, &bind_count, &have_binds,
+                                        aux, &have_aux);
+    free(binds);
+    if (ok && has_mapping != NULL) *has_mapping = have_binds || have_aux;
+    return ok;
+}
+
+bool web_func_apply_project_outputs(const char *json, size_t len)
+{
+    if (json == NULL || len == 0U) return false;
+    func_binding_t *binds = calloc(FUNC_BIND_MAX, sizeof(*binds));
+    if (binds == NULL) return false;
+    settings_aux_cfg_t aux[SETTINGS_AUX_COUNT];
+    size_t bind_count = 0;
+    bool have_binds = false, have_aux = false;
+    if (!web_parse_project_outputs(json, len, binds, &bind_count, &have_binds, aux, &have_aux)) {
+        free(binds);
+        return false;
     }
 
     bool handled = false;
+    bool apply_ok = true;
     if (have_binds) {
-        bool same = false;
-        bool locked = s_func_mutex != NULL &&
-                      xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE;
-        if (locked) {
-            same = s_func_bind_present && s_func_bind_count == bind_count &&
-                   web_bindings_equal(s_func_bind, binds, bind_count);
-            xSemaphoreGive(s_func_mutex);
-        }
-        if (!same) {
-            if (web_func_bind_commit(binds, bind_count)) {
-                (void)settings_func_bind_version_save(SETTINGS_FUNC_BIND_VERSION);
-            } else {
-                ESP_LOGW(TAG_FUNC, "project output bindings were not saved");
+        bool bind_ok = true;
+        if (s_bind_mutex != NULL &&
+            xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+            bind_ok = false;
+        } else {
+            bool same = false;
+            bool locked = s_func_mutex != NULL &&
+                          xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) == pdTRUE;
+            if (locked) {
+                same = s_func_bind_present && s_func_bind_count == bind_count &&
+                       web_bindings_equal(s_func_bind, binds, bind_count);
+                xSemaphoreGive(s_func_mutex);
             }
+            if (!same) {
+                if (web_func_bind_commit_locked(binds, bind_count)) {
+                    (void)settings_func_bind_version_save(SETTINGS_FUNC_BIND_VERSION);
+                } else {
+                    ESP_LOGW(TAG_FUNC, "project output bindings were not saved");
+                    bind_ok = false;
+                }
+            }
+            if (s_bind_mutex != NULL) xSemaphoreGive(s_bind_mutex);
+        }
+        if (!bind_ok) {
+            free(binds);
+            return false;
         }
         handled = true;
     }
@@ -1017,12 +1152,13 @@ bool web_func_apply_project_outputs(const char *json, size_t len)
             if (current[ch].level == aux[ch].level && current[ch].effect == aux[ch].effect) continue;
             if (web_func_aux_update(ch, aux[ch].level, aux[ch].effect) != WEB_AUX_UPDATE_OK) {
                 ESP_LOGW(TAG_FUNC, "project AUX config for channel %u was not saved", (unsigned)ch);
+                apply_ok = false;
             }
         }
         handled = true;
     }
     free(binds);
-    return handled;
+    return handled && apply_ok;
 }
 
 /* Recompute light/AUX outputs from the current binding list. Used after a
@@ -1066,6 +1202,10 @@ esp_err_t web_func_init(void)
     memset(s_fn, 0, sizeof(s_fn));
     s_func_mutex = xSemaphoreCreateMutex();
     if (s_func_mutex == NULL) return ESP_ERR_NO_MEM;
+    s_bind_mutex = xSemaphoreCreateMutex();
+    if (s_bind_mutex == NULL) return ESP_ERR_NO_MEM;
+    s_aux_mutex = xSemaphoreCreateMutex();
+    if (s_aux_mutex == NULL) return ESP_ERR_NO_MEM;
 
     esp_err_t err;
     {
@@ -1199,13 +1339,21 @@ esp_err_t web_func_reconcile_slots(const bool *slots)
     size_t old_bind_count;
     size_t new_bind_count;
     bool func_locked = false;
+    bool bind_locked = false;
     bool map_changed = false;
     bool bind_changed = false;
 
+    if (s_bind_mutex != NULL) {
+        if (xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        bind_locked = true;
+    }
     if (s_func_mutex != NULL) {
         if (xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
             /* Abort without pruning: an unlocked edit could race the apply path. */
             ESP_LOGW(TAG_FUNC, "web_func_reconcile_slots: function lock busy, skipped");
+            if (bind_locked) xSemaphoreGive(s_bind_mutex);
             return ESP_ERR_TIMEOUT;
         }
         func_locked = true;
@@ -1269,6 +1417,10 @@ esp_err_t web_func_reconcile_slots(const bool *slots)
 
     if (result != ESP_OK) {
         ESP_LOGW(TAG_FUNC, "web_func_reconcile_slots: NVS save failed, rolling back");
+        /* Restore both NVS records so a partial save (map ok, bindings failed,
+         * or vice versa) cannot survive the rollback. */
+        if (map_changed) (void)settings_func_map_save(old_map, SETTINGS_FUNC_MAP_COUNT);
+        if (bind_changed) (void)settings_func_bind_save(old_bind, old_bind_count);
         if (s_func_mutex == NULL) {
             memcpy(s_func_map, old_map, sizeof(old_map));
             memcpy(s_func_bind, old_bind, sizeof(old_bind));
@@ -1282,6 +1434,7 @@ esp_err_t web_func_reconcile_slots(const bool *slots)
             ESP_LOGW(TAG_FUNC, "web_func_reconcile_slots: rollback lock busy");
         }
     }
+    if (bind_locked) xSemaphoreGive(s_bind_mutex);
     func_tracks_cache_refresh();
     return result;
 }
@@ -1364,35 +1517,43 @@ bool web_func_bind_at(size_t idx, func_binding_t *out)
 
 void web_func_aux_snapshot(settings_aux_cfg_t out[SETTINGS_AUX_COUNT])
 {
-    if (s_func_mutex != NULL &&
-        xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
-        /* Fail-safe snapshot: report the factory-default AUX config. */
-        ESP_LOGW(TAG_FUNC, "web_func_aux_snapshot: function lock busy");
+    if (s_aux_mutex != NULL &&
+        xSemaphoreTake(s_aux_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+        /* Fail-safe snapshot: report zeros instead of a torn array. */
+        ESP_LOGW(TAG_FUNC, "web_func_aux_snapshot: aux lock busy");
         memset(out, 0, sizeof(s_aux_cfg));
         return;
     }
     memcpy(out, s_aux_cfg, sizeof(s_aux_cfg));
-    if (s_func_mutex != NULL) xSemaphoreGive(s_func_mutex);
+    if (s_aux_mutex != NULL) xSemaphoreGive(s_aux_mutex);
 }
 
 web_aux_update_t web_func_aux_update(uint8_t ch, uint8_t level, uint8_t fx)
 {
     if (ch >= SETTINGS_AUX_COUNT) return WEB_AUX_UPDATE_SAVE_FAIL;
+    if (s_aux_mutex != NULL &&
+        xSemaphoreTake(s_aux_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+        ESP_LOGW(TAG_FUNC, "web_func_aux_update: aux lock busy");
+        return WEB_AUX_UPDATE_SAVE_FAIL;
+    }
     settings_aux_cfg_t previous = s_aux_cfg[ch];
+    web_aux_update_t result = WEB_AUX_UPDATE_OK;
     s_aux_cfg[ch].level = level;
     s_aux_cfg[ch].effect = fx;
     if (settings_aux_cfg_save(s_aux_cfg, SETTINGS_AUX_COUNT) != ESP_OK) {
         s_aux_cfg[ch] = previous;
-        return WEB_AUX_UPDATE_SAVE_FAIL;
+        result = WEB_AUX_UPDATE_SAVE_FAIL;
+    } else {
+        uint8_t pwm = aux_level_to_pwm(level);
+        if (auxio_config(ch, pwm, 0, (auxio_effect_t)fx, aux_effect_period(fx)) != ESP_OK) {
+            s_aux_cfg[ch] = previous;
+            (void)settings_aux_cfg_save(s_aux_cfg, SETTINGS_AUX_COUNT);
+            uint8_t prev_pwm = aux_level_to_pwm(previous.level);
+            (void)auxio_config(ch, prev_pwm, 0, (auxio_effect_t)previous.effect,
+                               aux_effect_period(previous.effect));
+            result = WEB_AUX_UPDATE_APPLY_FAIL;
+        }
     }
-    uint8_t pwm = aux_level_to_pwm(level);
-    if (auxio_config(ch, pwm, 0, (auxio_effect_t)fx, aux_effect_period(fx)) != ESP_OK) {
-        s_aux_cfg[ch] = previous;
-        (void)settings_aux_cfg_save(s_aux_cfg, SETTINGS_AUX_COUNT);
-        uint8_t prev_pwm = aux_level_to_pwm(previous.level);
-        (void)auxio_config(ch, prev_pwm, 0, (auxio_effect_t)previous.effect,
-                           aux_effect_period(previous.effect));
-        return WEB_AUX_UPDATE_APPLY_FAIL;
-    }
-    return WEB_AUX_UPDATE_OK;
+    if (s_aux_mutex != NULL) xSemaphoreGive(s_aux_mutex);
+    return result;
 }

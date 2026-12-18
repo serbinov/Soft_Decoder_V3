@@ -1076,7 +1076,8 @@ test('27m. Status polling keeps metadata for a non-active loaded project', async
   await api.refreshStatus();
   const activeMeta = api.meta();
   assert.equal(activeMeta.savedId, 'deviceB', 'the active project still follows the device id');
-  assert.equal(activeMeta.revision, 9, 'the active project still follows the device revision');
+  assert.equal(activeMeta.revision, 4, 'a newer clean remote revision is not silently adopted');
+  assert.equal(api.stateProbe().conflictRevision, 9, 'it is surfaced as a conflict instead');
 });
 
 test('27n. The first status poll loads the active device project', async t => {
@@ -2143,4 +2144,784 @@ test('42. Pack import completion waits for the new project to become active', as
   assert.equal(await api.checkPackImportCompletion(), true, 'the new active project completes the import');
   assert.equal(api.project().id, 'pack_project');
   assert.equal(api.stateProbe().savedId, 'pack_project');
+});
+
+/* Shared fixture for the reference-clone save paths: /state reports the
+ * built-in reference as active, saves succeed unless configured to fail and
+ * /apply updates the reported active project. */
+function referenceCloneFixture(t, opts = {}) {
+  const state = Object.assign({ ok: true, active: true, id: 'locomotive_default', revision: 4 }, opts.state || {});
+  let projects = opts.projects || [];
+  let saveFailures = opts.saveFailures || 0;
+  let assetMissing = !!opts.assetMissing;
+  let nextRevision = opts.nextRevision || 1;
+  const saves = [], applies = [], assetsCalls = [];
+  const fetch = async (url, init) => {
+    if (url.startsWith('/api/sound/graph/state')) return Object.assign({}, state);
+    if (url.startsWith('/api/sound/graph/projects')) {
+      const list = typeof projects === 'function' ? projects() : projects;
+      return { ok: true, projects: list };
+    }
+    if (url.startsWith('/api/sound/graph/save')) {
+      const u = new URL(url, 'http://preview');
+      saves.push({ id: u.searchParams.get('id'), expected: Number(u.searchParams.get('expectedRevision')) || 0,
+        draft: u.searchParams.get('draft') === '1', body: init && init.body });
+      if (saveFailures > 0) { saveFailures -= 1; return { ok: false, status: 500, error: 'disk full' }; }
+      return { ok: true, revision: nextRevision++ };
+    }
+    if (url.startsWith('/api/sound/graph/apply')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id'), revision = Number(u.searchParams.get('revision')) || 0;
+      applies.push({ id, revision });
+      state.active = true; state.id = id; state.revision = revision;
+      return { ok: true };
+    }
+    if (url.startsWith('/api/sound/graph/asset')) {
+      const file = new URL(url, 'http://preview').searchParams.get('file');
+      assetsCalls.push(file);
+      if (assetMissing) return { ok: false, status: 404, error: 'missing asset' };
+      return { ok: true, asset: { file, size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    if (url.startsWith('/api/sound/graph/validate')) return { ok: true, diagnostics: [] };
+    if (url.startsWith('/api/motor')) return { ok: true, speed: 0 };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/audio/volume')) return { ok: true };
+    return { ok: true };
+  };
+  const fx = createEditorFixture(t, { fetch });
+  fx.saves = saves; fx.applies = applies; fx.assetsCalls = assetsCalls; fx.state = state;
+  fx.setProjects = p => { projects = p; };
+  fx.setAssetMissing = v => { assetMissing = !!v; };
+  fx.setSaveFailures = n => { saveFailures = n; };
+  fx.readyReference = async () => {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    fx.api.resetAutoLoad();
+    await fx.api.refreshStatus();
+    assert.equal(fx.api.stateProbe().referenceMode, true, 'reference is the loaded project');
+    assert.equal(fx.api.project().id, 'locomotive_default');
+    return fx.api.stateProbe();
+  };
+  return fx;
+}
+
+test('43. Cancelling the validation force-save dialog rolls back the reference clone', async t => {
+  const fx = referenceCloneFixture(t);
+  const { api, dom } = fx;
+  const before = await fx.readyReference();
+  const original = JSON.parse(JSON.stringify(api.project()));
+  const invalid = JSON.parse(JSON.stringify(original));
+  const cue = invalid.mix.blocks.find(b => b.type === 'sound_cue' && b.scheme);
+  assert.ok(cue, 'the reference has a Sound block');
+  invalid.mix.links = invalid.mix.links.filter(l => l.to !== cue.id);
+  api.setProject(invalid);
+  assert.ok(api.validate().diagnostics.some(d => d.severity !== 'warning'), 'the graph has validation errors');
+
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Клон с ошибками';
+  dom.getEl('clone_project_create').onclick();
+  await waitFor(() => dom.getEl('save_overlay').classList.contains('on') && dom.getEl('save_overlay_errors').innerHTML.length > 0);
+  assert.notEqual(api.project().id, 'locomotive_default', 'the clone branch mutates the working copy before the prompt');
+  assert.equal(api.stateProbe().referenceMode, false);
+  dom.getEl('save_overlay_cancel').onclick();
+  await saving;
+
+  const after = api.stateProbe();
+  assert.equal(api.project().id, 'locomotive_default', 'the reference id is restored');
+  assert.equal(api.project().name, original.name, 'the reference name is restored');
+  assert.equal(after.referenceMode, true, 'the editor is in reference mode again');
+  assert.equal(after.savedId, '');
+  assert.equal(after.revision, 0);
+  assert.equal(after.activeProjectId, '__reference__');
+  assert.equal(after.deviceReferenceActive, true);
+  assert.equal(after.dirty, true, 'the unsaved edits stay in the editor');
+  assert.equal(after.knownProjectCount, before.knownProjectCount);
+  assert.ok(!after.knownProjectNames.includes('клон с ошибками'), 'the rejected clone name is not remembered');
+  assert.equal(fx.saves.length, 0, 'nothing was saved');
+  assert.equal(fx.applies.length, 0, 'nothing was applied');
+  assert.match(dom.getEl('b_save').textContent, /Клонир|Clone/, 'the save button is back to Clone');
+
+  /* Retrying must ask for the clone name again instead of skipping the dialog. */
+  const firstDialog = dom.getEl('clone_project_dialog');
+  const retry = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.elements.get('clone_project_dialog') !== firstDialog && dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_cancel').onclick();
+  await retry;
+  assert.equal(fx.saves.length, 0);
+});
+
+test('43b. Cancelling the missing-assets force-save dialog rolls back the reference clone', async t => {
+  const fx = referenceCloneFixture(t, { assetMissing: true });
+  const { api, dom } = fx;
+  await fx.readyReference();
+  const original = JSON.parse(JSON.stringify(api.project()));
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Клон без звуков';
+  dom.getEl('clone_project_create').onclick();
+  await waitFor(() => dom.getEl('save_overlay_errors').innerHTML.length > 0);
+  assert.match(dom.getEl('save_overlay_errors').innerHTML, /WAV/);
+  dom.getEl('save_overlay_cancel').onclick();
+  await saving;
+
+  const after = api.stateProbe();
+  assert.equal(api.project().id, 'locomotive_default');
+  assert.equal(api.project().name, original.name);
+  assert.equal(after.referenceMode, true);
+  assert.equal(after.deviceReferenceActive, true);
+  assert.equal(after.savedId, '');
+  assert.ok(!after.knownProjectNames.includes('клон без звуков'));
+  assert.equal(fx.saves.length, 0);
+});
+
+test('44. Hitting the project limit after the clone prompt restores the reference state', async t => {
+  const nine = Array.from({ length: 9 }, (_, i) => ({ id: 'p' + i, name: 'Project ' + i, revision: 1 }));
+  const ten = nine.concat([{ id: 'p9', name: 'Project 9', revision: 1 }]);
+  let projectCalls = 0;
+  const fx = referenceCloneFixture(t, { projects: () => (++projectCalls === 1 ? nine : ten) });
+  const { api, dom } = fx;
+  await fx.readyReference();
+  const original = JSON.parse(JSON.stringify(api.project()));
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Десятый проект';
+  dom.getEl('clone_project_create').onclick();
+  await saving;
+  await waitFor(() => dom.getEl('projects_limit_dialog').children.length > 0);
+
+  const probe = api.stateProbe();
+  assert.equal(api.project().id, 'locomotive_default', 'the reference id is restored');
+  assert.equal(api.project().name, original.name, 'the reference name is restored');
+  assert.equal(probe.referenceMode, true);
+  assert.equal(probe.deviceReferenceActive, true);
+  assert.equal(probe.knownProjectCount, 9, 'known names/count are rolled back to the pre-clone snapshot');
+  assert.ok(!probe.knownProjectNames.includes('десятый проект'));
+  assert.equal(projectCalls, 2, 'the clone saw the newly reached limit on the second project list');
+  assert.equal(fx.saves.length, 0);
+  dom.getEl('projects_limit_ok').onclick();
+});
+
+test('45. A non-forced validation failure while cloning the reference restores the reference state', async t => {
+  const fx = referenceCloneFixture(t, { projects: [{ id: 'existing', name: 'Existing', revision: 2 }] });
+  const { api, dom } = fx;
+  await fx.readyReference();
+  const original = JSON.parse(JSON.stringify(api.project()));
+  const invalid = JSON.parse(JSON.stringify(original));
+  const cue = invalid.mix.blocks.find(b => b.type === 'sound_cue' && b.scheme);
+  invalid.mix.links = invalid.mix.links.filter(l => l.to !== cue.id);
+  api.setProject(invalid);
+
+  const firstDialog = dom.getEl('clone_project_dialog');
+  const saving = api.doSave();
+  await waitFor(() => dom.elements.get('clone_project_dialog') !== firstDialog && dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Клон-по-ошибке';
+  dom.getEl('clone_project_create').onclick();
+  await saving;
+
+  const after = api.stateProbe();
+  assert.equal(api.project().id, 'locomotive_default');
+  assert.equal(api.project().name, original.name);
+  assert.equal(after.referenceMode, true, 'the editor is in reference mode again');
+  assert.equal(after.savedId, '');
+  assert.equal(after.revision, 0);
+  assert.equal(after.knownProjectCount, 1);
+  assert.ok(!after.knownProjectNames.includes('клон-по-ошибке'));
+  assert.equal(fx.saves.length, 0, 'nothing was sent to /save');
+
+  /* The next save still shows the clone dialog. */
+  const secondDialog = dom.getEl('clone_project_dialog');
+  const retry = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.elements.get('clone_project_dialog') !== secondDialog && dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_cancel').onclick();
+  await retry;
+  assert.equal(fx.saves.length, 0);
+});
+
+test('46. A /save failure restores the reference clone and the next save still activates it', async t => {
+  const fx = referenceCloneFixture(t, { projects: [{ id: 'existing', name: 'Existing', revision: 2 }], saveFailures: 1 });
+  const { api, dom } = fx;
+  await fx.readyReference();
+  const original = JSON.parse(JSON.stringify(api.project()));
+
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Новый клон';
+  dom.getEl('clone_project_create').onclick();
+  await waitFor(() => dom.getEl('save_overlay_msg').textContent.includes('disk full'));
+  assert.equal(fx.saves.length, 1);
+  assert.equal(fx.saves[0].expected, 0, 'the clone is saved as a new project');
+  dom.getEl('save_overlay_ok').onclick();
+  await saving;
+
+  let probe = api.stateProbe();
+  assert.equal(api.project().id, 'locomotive_default', 'the reference id is restored after /save fails');
+  assert.equal(api.project().name, original.name);
+  assert.equal(probe.referenceMode, true);
+  assert.equal(probe.savedId, '');
+  assert.equal(probe.revision, 0);
+  assert.equal(probe.activeProjectId, '__reference__');
+  assert.equal(probe.deviceReferenceActive, true);
+  assert.equal(probe.knownProjectCount, 1);
+  assert.ok(!probe.knownProjectNames.includes('новый клон'), 'the failed clone name is not remembered');
+  assert.equal(fx.applies.length, 0);
+
+  /* The next save must ask for a clone name again and activate the copy. */
+  const firstDialog = dom.getEl('clone_project_dialog');
+  const retry = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.elements.get('clone_project_dialog') !== firstDialog && dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Новый клон';
+  dom.getEl('clone_project_create').onclick();
+  await waitFor(() => fx.saves.length === 2 && fx.applies.length === 1 && !api.stateProbe().busy && !dom.getEl('b_save').textContent.endsWith('*'));
+  const saved = fx.saves[1];
+  assert.notEqual(saved.id, 'locomotive_default');
+  assert.equal(saved.expected, 0);
+  assert.equal(saved.draft, false);
+  assert.equal(fx.applies[0].id, saved.id);
+  probe = api.stateProbe();
+  assert.equal(probe.activeProjectId, saved.id, 'saving the clone of the active reference activates it');
+  assert.equal(probe.referenceMode, false);
+  assert.equal(probe.deviceReferenceActive, false);
+  assert.equal(api.project().id, saved.id);
+  assert.equal(api.project().name, 'Новый клон');
+  assert.equal(probe.dirty, false);
+});
+
+test('47. Overlapping status polls auto-load once and ignore stale responses or failures', async t => {
+  let state = { active: false, id: '', revision: 0 };
+  let deferState = false;
+  const pending = [];
+  let projectFetches = 0;
+  let targetProject = null;
+  const { api } = createEditorFixture(t, { fetch: async url => {
+    if (url.startsWith('/api/sound/graph/state')) {
+      if (deferState) return await new Promise((resolve, reject) => pending.push({ resolve, reject }));
+      return Object.assign({ ok: true }, state);
+    }
+    if (url.startsWith('/api/sound/graph/project')) {
+      projectFetches += 1;
+      return { ok: true, revision: 5, project: { id: 'target', name: 'Target', editor: { project: targetProject } } };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    return { ok: true };
+  } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  targetProject = JSON.parse(JSON.stringify(api.project()));
+  targetProject.id = 'target'; targetProject.name = 'Target';
+  api.setProject(Object.assign({}, api.project(), { id: 'stale_draft', name: 'Stale draft' }));
+  state = { active: true, id: 'target', revision: 5 };
+  api.resetAutoLoad();
+  deferState = true;
+  const p1 = api.refreshStatus();
+  const p2 = api.refreshStatus();
+  await waitFor(() => pending.length === 2);
+
+  /* The newest poll answers first and auto-loads the active project. */
+  pending[1].resolve({ ok: true, active: true, id: 'target', revision: 5 });
+  await p2;
+  assert.equal(api.project().id, 'target');
+  assert.equal(api.project().name, 'Target');
+  assert.equal(api.stateProbe().activeProjectId, 'target');
+  assert.equal(projectFetches, 1, 'the active project is loaded once');
+
+  /* The older poll answers late with the pre-switch (legacy) state. */
+  pending[0].resolve({ ok: true, active: false, id: '', revision: 0 });
+  await p1;
+  deferState = false;
+  assert.equal(api.project().id, 'target', 'the stale poll did not load the built-in reference');
+  assert.equal(api.stateProbe().activeProjectId, 'target', 'the stale poll did not overwrite the active project');
+  assert.equal(api.stateProbe().online, true);
+  assert.equal(projectFetches, 1, 'the stale poll did not run auto-load again');
+
+  /* A stale failure must not mark the newer successful poll offline. */
+  deferState = true;
+  const p3 = api.refreshStatus();
+  const p4 = api.refreshStatus();
+  await waitFor(() => pending.length === 4);
+  pending[3].resolve({ ok: true, active: true, id: 'target', revision: 5 });
+  await p4;
+  assert.equal(api.stateProbe().online, true);
+  pending[2].reject(new Error('offline'));
+  await p3;
+  deferState = false;
+  assert.equal(api.stateProbe().online, true, 'a stale failed poll does not flip the connection offline');
+  assert.equal(api.project().id, 'target');
+});
+
+test('48. A stale /state poll cannot undo project activation or a clone save', async t => {
+  let state = { active: true, id: 'locomotive_default', revision: 4 };
+  let deferState = false;
+  let remoteProject = null;
+  const pending = [], saves = [], applies = [];
+  const { api, dom } = createEditorFixture(t, { fetch: async (url, init) => {
+    if (url.startsWith('/api/sound/graph/state')) {
+      if (deferState) { deferState = false; return await new Promise(resolve => pending.push(resolve)); }
+      return Object.assign({ ok: true }, state);
+    }
+    if (url.startsWith('/api/sound/graph/projects')) return { ok: true, projects: [{ id: 'beta', name: 'Beta', revision: 2 }] };
+    if (url.startsWith('/api/sound/graph/project?')) return { ok: true, revision: 2, project: { id: 'beta', name: 'Beta', editor: { project: remoteProject } } };
+    if (url.startsWith('/api/sound/graph/apply')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id'), revision = Number(u.searchParams.get('revision')) || 0;
+      applies.push({ id, revision });
+      state = { active: true, id, revision };
+      return { ok: true };
+    }
+    if (url.startsWith('/api/sound/graph/reference')) { state = { active: true, id: 'locomotive_default', revision: 4 }; return { ok: true }; }
+    if (url.startsWith('/api/sound/graph/save')) {
+      const u = new URL(url, 'http://preview');
+      saves.push({ id: u.searchParams.get('id'), expected: Number(u.searchParams.get('expectedRevision')) || 0 });
+      return { ok: true, revision: 1 };
+    }
+    if (url.startsWith('/api/sound/graph/asset')) {
+      const file = new URL(url, 'http://preview').searchParams.get('file');
+      return { ok: true, asset: { file, size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/audio/volume')) return { ok: true };
+    if (url.startsWith('/api/sound/graph/validate')) return { ok: true, diagnostics: [] };
+    return { ok: true };
+  } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  remoteProject = JSON.parse(JSON.stringify(api.project()));
+  remoteProject.id = 'beta'; remoteProject.name = 'Beta';
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  assert.equal(api.stateProbe().deviceReferenceActive, true);
+
+  /* A poll started before activation returns the old reference state late. */
+  deferState = true;
+  const staleActivate = api.refreshStatus();
+  await waitFor(() => pending.length === 1 && deferState === false);
+  await api.activateSavedProject({ id: 'beta', name: 'Beta', revision: 2 });
+  assert.equal(api.project().id, 'beta');
+  assert.equal(api.stateProbe().activeProjectId, 'beta');
+  assert.equal(api.stateProbe().referenceMode, false);
+  assert.equal(api.stateProbe().deviceReferenceActive, false);
+  pending[0]({ ok: true, active: true, id: 'locomotive_default', revision: 4 });
+  await staleActivate;
+  let probe = api.stateProbe();
+  assert.equal(probe.activeProjectId, 'beta', 'the stale reference poll did not overwrite activeProjectId');
+  assert.equal(probe.deviceReferenceActive, false, 'the stale poll did not restore deviceReferenceActive');
+  assert.equal(probe.referenceMode, false);
+  assert.equal(api.project().id, 'beta');
+
+  /* The same for activateReference(): a stale saved-project poll is ignored. */
+  deferState = true;
+  const staleReference = api.refreshStatus();
+  await waitFor(() => pending.length === 2 && deferState === false);
+  await api.activateReference();
+  assert.equal(api.project().id, 'locomotive_default');
+  assert.equal(api.stateProbe().activeProjectId, '__reference__');
+  assert.equal(api.stateProbe().referenceMode, true);
+  assert.equal(api.stateProbe().deviceReferenceActive, true);
+  pending[1]({ ok: true, active: true, id: 'beta', revision: 2 });
+  await staleReference;
+  probe = api.stateProbe();
+  assert.equal(probe.activeProjectId, '__reference__', 'the stale saved-project poll did not overwrite activeProjectId');
+  assert.equal(probe.deviceReferenceActive, true, 'the stale poll did not clear deviceReferenceActive');
+  assert.equal(probe.referenceMode, true);
+  assert.equal(api.project().id, 'locomotive_default');
+
+  /* And for a clone save of the active reference: an old reference poll must
+     not undo the activation done by the save. */
+  deferState = true;
+  const staleSave = api.refreshStatus();
+  await waitFor(() => pending.length === 3 && deferState === false);
+  const firstDialog = dom.getEl('clone_project_dialog');
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => dom.elements.get('clone_project_dialog') !== firstDialog && dom.getEl('clone_project_dialog').children.length > 0);
+  dom.getEl('clone_project_name').value = 'Свежий клон';
+  dom.getEl('clone_project_create').onclick();
+  const appliesBefore = applies.length;
+  await waitFor(() => saves.length === 1 && applies.length === appliesBefore + 1 && !api.stateProbe().busy);
+  const savedId = saves[0].id;
+  assert.equal(applies[appliesBefore].id, savedId, 'the clone save applied the new project');
+  pending[2]({ ok: true, active: true, id: 'locomotive_default', revision: 4 });
+  await staleSave;
+  probe = api.stateProbe();
+  assert.equal(probe.activeProjectId, savedId, 'the stale reference poll did not undo the clone activation');
+  assert.equal(probe.referenceMode, false);
+  assert.equal(probe.deviceReferenceActive, false);
+  assert.equal(api.project().id, savedId);
+  await saving;
+});
+
+test('49. A newer clean applied revision is surfaced as a conflict and blocks overwrite', async t => {
+  let state = { active: false, id: '', revision: 0 };
+  let remoteProject = null;
+  const saves = [], applies = [];
+  const { api, dom } = createEditorFixture(t, { fetch: async (url, init) => {
+    if (url.startsWith('/api/sound/graph/state')) return Object.assign({ ok: true }, state);
+    if (url.startsWith('/api/sound/graph/projects')) return { ok: true, projects: [{ id: 'demo', name: 'Demo', revision: 8 }] };
+    if (url.startsWith('/api/sound/graph/project?')) return { ok: true, revision: 8, project: { id: 'demo', name: 'Demo reloaded', editor: { project: remoteProject } } };
+    if (url.startsWith('/api/sound/graph/save')) {
+      const u = new URL(url, 'http://preview');
+      saves.push({ id: u.searchParams.get('id'), expected: Number(u.searchParams.get('expectedRevision')) || 0 });
+      return { ok: true, revision: 6 };
+    }
+    if (url.startsWith('/api/sound/graph/apply')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id'), revision = Number(u.searchParams.get('revision')) || 0;
+      applies.push({ id, revision });
+      state = { active: true, id, revision };
+      return { ok: true };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/motor')) return { ok: true, speed: 0 };
+    if (url.startsWith('/api/sound/graph/asset')) {
+      const file = new URL(url, 'http://preview').searchParams.get('file');
+      return { ok: true, asset: { file, size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    if (url.startsWith('/api/sound/graph/validate')) return { ok: true, diagnostics: [] };
+    return { ok: true };
+  } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const local = JSON.parse(JSON.stringify(api.project()));
+  local.id = 'demo'; local.name = 'Demo';
+  remoteProject = JSON.parse(JSON.stringify(local));
+  remoteProject.name = 'Demo reloaded';
+  api.setProject(local);
+  api.setMeta('demo', 5);
+  state = { active: true, id: 'demo', revision: 5 };
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  assert.equal(api.stateProbe().dirty, false);
+  assert.equal(api.stateProbe().referenceMode, false, 'an active non-reference project is editable');
+  assert.equal(api.meta().revision, 5);
+  assert.equal(api.stateProbe().conflict, null);
+
+  /* Another client saves and applies revision 8 while this copy stays clean. */
+  state = { active: true, id: 'demo', revision: 8 };
+  await api.refreshStatus();
+  let probe = api.stateProbe();
+  assert.equal(api.meta().revision, 5, 'a newer clean remote revision is not silently adopted');
+  assert.equal(probe.savedId, 'demo');
+  assert.equal(probe.dirty, false);
+  assert.equal(probe.conflictRevision, 8, 'the newer applied revision is recorded as a conflict');
+  assert.equal(probe.conflict.expectedRevision, 5);
+  assert.match(dom.getEl('status_txt').textContent, /другом|another|changed/i);
+
+  await api.doSave();
+  assert.equal(saves.length, 0, 'the conflicting save does not overwrite the remote project');
+  assert.equal(api.meta().revision, 5);
+  assert.equal(api.stateProbe().conflictRevision, 8);
+  assert.match(dom.getEl('status_txt').textContent, /Не сохранено|Not saved|другом|another|changed/i);
+
+  /* Reloading the active project from the device adopts the applied revision
+     and clears the conflict. */
+  await api.activateSavedProject({ id: 'demo', name: 'Demo', revision: 8 });
+  probe = api.stateProbe();
+  assert.equal(probe.conflict, null, 'reloading clears the conflict');
+  assert.equal(api.meta().revision, 8, 'the reloaded revision is adopted');
+  assert.equal(api.project().name, 'Demo reloaded');
+  assert.equal(probe.dirty, false);
+  assert.equal(probe.referenceMode, false);
+  assert.equal(probe.activeProjectId, 'demo');
+});
+
+test('49b. A newer clean remote revision drops a deferred apply instead of rolling it back', async t => {
+  let state = { active: false, id: '', revision: 0 };
+  let latestRevision = 5, motorSpeed = 1, applyOk = false;
+  const saves = [], applies = [];
+  const { api, dom } = createEditorFixture(t, { fetch: async (url, init) => {
+    if (url.startsWith('/api/sound/graph/state')) return Object.assign({ ok: true }, state);
+    if (url.startsWith('/api/sound/graph/save')) {
+      saves.push(Number(new URL(url, 'http://preview').searchParams.get('expectedRevision')) || 0);
+      latestRevision += 1;
+      return { ok: true, revision: latestRevision };
+    }
+    if (url.startsWith('/api/sound/graph/apply')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id'), revision = Number(u.searchParams.get('revision')) || 0;
+      applies.push({ id, revision });
+      if (!applyOk) return { ok: false, status: 409, error: 'motor must be stopped' };
+      state = { active: true, id, revision: latestRevision };
+      return { ok: true };
+    }
+    if (url.startsWith('/api/motor')) return { ok: true, speed: motorSpeed };
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/audio/volume')) return { ok: true };
+    if (url.startsWith('/api/sound/graph/validate')) return { ok: true, diagnostics: [] };
+    if (url.startsWith('/api/sound/graph/asset')) {
+      const file = new URL(url, 'http://preview').searchParams.get('file');
+      return { ok: true, asset: { file, size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    return { ok: true };
+  } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const local = JSON.parse(JSON.stringify(api.project()));
+  local.id = 'demo'; local.name = 'Demo';
+  api.setProject(local);
+  api.setMeta('demo', 5);
+  state = { active: true, id: 'demo', revision: 5 };
+  api.resetAutoLoad();
+  await api.refreshStatus();
+  assert.equal(api.stateProbe().dirty, false);
+
+  api.setProject(Object.assign({}, api.project(), { name: 'Edit while motor runs' }));
+  const saving = dom.getEl('b_save').onclick();
+  await waitFor(() => !api.stateProbe().busy && saves.length === 1 && applies.length === 1);
+  await saving;
+  assert.equal(saves[0], 5, 'the save uses the loaded revision');
+  assert.equal(applies[0].revision, 6, 'the save targets revision 6');
+  assert.equal(api.meta().revision, 6, 'the saved revision advances even though apply was refused');
+  assert.equal(api.stateProbe().dirty, false);
+
+  /* Another client applies revision 8 before the motor stops. */
+  state = { active: true, id: 'demo', revision: 8 };
+  motorSpeed = 0; applyOk = true;
+  await api.refreshStatus();
+  const probe = api.stateProbe();
+  assert.equal(api.meta().revision, 6, 'the local base revision stays until the conflict is resolved');
+  assert.equal(probe.conflictRevision, 8, 'the newer applied revision is a conflict');
+  assert.equal(applies.length, 1, 'the deferred apply of revision 6 is dropped, not replayed over revision 8');
+  assert.equal(state.revision, 8, 'the remote revision remains active on the device');
+  assert.match(dom.getEl('status_txt').textContent, /другом|another|changed/i);
+});
+
+/* Fixture for project deletion: /projects lists saved projects, /project
+ * returns their editor copies and /delete updates the list and the active
+ * project reported by /state. */
+function projectDeletionFixture(t, opts = {}) {
+  const projectDefs = opts.projects || [
+    { id: 'alpha', name: 'Alpha', revision: 3 },
+    { id: 'beta', name: 'Beta', revision: 2 }
+  ];
+  const activeDef = opts.active || projectDefs[0] || { id: 'locomotive_default', name: 'ChME3', revision: 4 };
+  let state = { active: false, id: '', revision: 0 };
+  let projects = [];
+  const projectData = {};
+  const deleteCalls = [], applies = [];
+  const fetch = async (url, init) => {
+    if (url.startsWith('/api/sound/graph/state')) return Object.assign({ ok: true }, state);
+    if (url.startsWith('/api/sound/graph/projects')) return { ok: true, projects: projects.slice() };
+    if (url.startsWith('/api/sound/graph/project?')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id');
+      const doc = projectData[id];
+      if (!doc) return { ok: false, status: 404, error: 'no editor copy' };
+      return { ok: true, revision: Number(u.searchParams.get('revision')) || 1, project: { id, name: doc.name, editor: { project: doc } } };
+    }
+    if (url.startsWith('/api/sound/graph/delete')) {
+      const id = new URL(url, 'http://preview').searchParams.get('id');
+      deleteCalls.push(id);
+      projects = projects.filter(p => p.id !== id);
+      if (state.id === id) state = { active: false, id: '', revision: 0 };
+      return { ok: true };
+    }
+    if (url.startsWith('/api/sound/graph/apply')) {
+      const u = new URL(url, 'http://preview');
+      const id = u.searchParams.get('id'), revision = Number(u.searchParams.get('revision')) || 0;
+      applies.push({ id, revision });
+      state = { active: true, id, revision };
+      return { ok: true };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    if (url.startsWith('/api/audio/volume')) return { ok: true };
+    if (url.startsWith('/api/sound/graph/asset')) {
+      const file = new URL(url, 'http://preview').searchParams.get('file');
+      return { ok: true, asset: { file, size: 100, crc32: '0', sampleRate: 44100, channels: 1, bits: 16, durationMs: 100 } };
+    }
+    if (url.startsWith('/api/sound/graph/validate')) return { ok: true, diagnostics: [] };
+    if (url.startsWith('/api/motor')) return { ok: true, speed: 0 };
+    return { ok: true };
+  };
+  const fx = createEditorFixture(t, { fetch });
+  fx.deleteCalls = deleteCalls; fx.applies = applies; fx.projectData = projectData;
+  fx.getState = () => state;
+  fx.ready = async () => {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const base = JSON.parse(JSON.stringify(fx.api.project()));
+    projectDefs.forEach(def => {
+      const doc = JSON.parse(JSON.stringify(base));
+      doc.id = def.id; doc.name = def.name;
+      projectData[def.id] = doc;
+    });
+    projects = projectDefs.map(d => ({ id: d.id, name: d.name, revision: d.revision }));
+    state = { active: true, id: activeDef.id, revision: activeDef.revision };
+    fx.api.resetAutoLoad();
+    await fx.api.refreshStatus();
+    return fx.api.stateProbe();
+  };
+  return fx;
+}
+
+test('50. Deleting a dirty loaded non-active project asks first and follows the actual active project', async t => {
+  const fx = projectDeletionFixture(t);
+  const { api, dom, context } = fx;
+  await fx.ready();
+  assert.equal(api.project().id, 'alpha');
+  assert.equal(api.stateProbe().activeProjectId, 'alpha');
+
+  /* Load a different saved project manually; the device stays on alpha. */
+  assert.equal(await api.adoptActiveDeviceProject('beta', 2, { manual: true }), true);
+  assert.equal(api.project().id, 'beta');
+  assert.equal(api.stateProbe().referenceMode, false);
+  assert.equal(api.stateProbe().activeProjectId, 'alpha');
+  api.setProject(Object.assign({}, api.project(), { name: 'Beta dirty' }));
+  assert.equal(api.stateProbe().dirty, true, 'the loaded non-active project has unsaved edits');
+
+  const draftMarker = '{"previous":"draft"}';
+  let marker = null;
+  context.localStorage.removeItem('aura_blocks_project_backup_v1');
+  const confirms = [];
+  let answers = [];
+  context.confirm = msg => {
+    confirms.push(String(msg));
+    /* Simulate a persisted scratch draft existing when the discard is confirmed
+       (an applyOutputs timer may rewrite the real draft meanwhile). */
+    if(marker && /Несохранённые|Unsaved/.test(String(msg))) context.localStorage.setItem('aura_blocks_project_v1', marker);
+    return answers.length ? answers.shift() : true;
+  };
+
+  /* Cancel the discard prompt reached through the Saved projects trash icon. */
+  dom.getEl('b_saved_projects').dispatchEvent({ type: 'click', stopPropagation() {} });
+  await waitFor(() => dom.getEl('saved_projects_panel').children.length === 3);
+  const betaRow = dom.getEl('saved_projects_panel').children[2];
+  assert.ok(betaRow.children[3].className.includes('tm-proj-del'));
+  answers = [true, false];
+  betaRow.children[3].onclick({ stopPropagation() {} });
+  await waitFor(() => confirms.length === 2 && !api.stateProbe().busy);
+
+  assert.equal(fx.deleteCalls.length, 0, 'cancelling the discard prompt does not delete the project');
+  assert.match(confirms[0], /Удалить|Delete/, 'the delete confirmation is asked first');
+  assert.match(confirms[1], /Несохранённые|Unsaved/, 'a dirty editor asks before its state is replaced');
+  assert.equal(api.project().id, 'beta');
+  assert.equal(api.project().name, 'Beta dirty');
+  assert.equal(api.stateProbe().dirty, true, 'the unsaved edits are kept');
+  assert.equal(context.localStorage.getItem('aura_blocks_project_backup_v1'), null, 'no draft is archived on cancel');
+
+  /* Confirm the deletion through the device-projects path (deleteDeviceProject).
+     The device still runs alpha, so the editor follows alpha and referenceMode
+     must not become true. */
+  marker = draftMarker;
+  answers = [true, true];
+  confirms.length = 0;
+  assert.equal(await api.deleteDeviceProject('beta', 'Beta'), true);
+  const probe = api.stateProbe();
+  assert.equal(fx.deleteCalls.length, 1, 'the project is deleted once');
+  assert.equal(confirms.length, 2);
+  assert.match(confirms[1], /Несохранённые|Unsaved/);
+  assert.equal(context.localStorage.getItem('aura_blocks_project_backup_v1'), draftMarker,
+    'the dirty draft is archived before it is replaced');
+  assert.equal(api.project().id, 'alpha', 'the editor follows the project the device is still running');
+  assert.equal(api.project().name, 'Alpha');
+  assert.equal(probe.activeProjectId, 'alpha');
+  assert.equal(probe.referenceMode, false, 'reference mode is not set while another project is active');
+  assert.equal(probe.deviceReferenceActive, false);
+  assert.equal(probe.dirty, false);
+  assert.match(dom.getEl('status_txt').textContent, /удалён|deleted/i);
+});
+
+test('50b. Deleting the dirty active project asks first and falls back to the reference', async t => {
+  const fx = projectDeletionFixture(t);
+  const { api, context, dom } = fx;
+  await fx.ready();
+  assert.equal(api.project().id, 'alpha');
+  api.setProject(Object.assign({}, api.project(), { name: 'Alpha dirty' }));
+  assert.equal(api.stateProbe().dirty, true);
+
+  const draftMarker = '{"active":"draft"}';
+  context.localStorage.removeItem('aura_blocks_project_backup_v1');
+  const confirms = [];
+  context.confirm = msg => {
+    confirms.push(String(msg));
+    if(/Несохранённые|Unsaved/.test(String(msg))) context.localStorage.setItem('aura_blocks_project_v1', draftMarker);
+    return true;
+  };
+
+  assert.equal(await api.deleteDeviceProject('alpha', 'Alpha'), true);
+  const probe = api.stateProbe();
+  assert.equal(fx.deleteCalls.includes('alpha'), true, 'the active project is deleted');
+  assert.equal(confirms.length, 2, 'the delete and the dirty-discard are both confirmed');
+  assert.match(confirms[1], /Несохранённые|Unsaved/);
+  assert.equal(context.localStorage.getItem('aura_blocks_project_backup_v1'), draftMarker,
+    'the dirty draft is archived before the reference replaces it');
+  assert.equal(api.project().id, 'locomotive_default', 'the built-in reference is loaded');
+  assert.equal(probe.activeProjectId, '__reference__');
+  assert.equal(probe.referenceMode, true, 'the device fell back to legacy/reference');
+  assert.equal(probe.deviceReferenceActive, false);
+  assert.equal(probe.dirty, false);
+  assert.match(dom.getEl('status_txt').textContent, /удалён|deleted/i);
+});
+
+test('50c. Deleting a loaded project while the reference is active keeps referenceMode on', async t => {
+  const fx = projectDeletionFixture(t, {
+    active: { id: 'locomotive_default', name: 'ChME3', revision: 4 },
+    projects: [{ id: 'beta', name: 'Beta', revision: 2 }]
+  });
+  const { api, context, dom } = fx;
+  const ready = await fx.ready();
+  assert.equal(ready.referenceMode, true);
+  assert.equal(ready.deviceReferenceActive, true);
+  assert.equal(api.project().id, 'locomotive_default');
+
+  assert.equal(await api.adoptActiveDeviceProject('beta', 2, { manual: true }), true);
+  assert.equal(api.project().id, 'beta');
+  assert.equal(api.stateProbe().activeProjectId, '__reference__');
+  api.setProject(Object.assign({}, api.project(), { name: 'Beta dirty' }));
+  assert.equal(api.stateProbe().dirty, true);
+
+  const confirms = [];
+  context.confirm = msg => { confirms.push(String(msg)); return true; };
+  assert.equal(await api.deleteDeviceProject('beta', 'Beta'), true);
+  const probe = api.stateProbe();
+  assert.equal(confirms.length, 2);
+  assert.equal(api.project().id, 'locomotive_default', 'the reference is loaded because the device runs it');
+  assert.equal(probe.activeProjectId, '__reference__');
+  assert.equal(probe.referenceMode, true, 'reference mode is derived from the actual active project');
+  assert.equal(probe.deviceReferenceActive, true);
+  assert.equal(probe.dirty, false);
+  assert.match(dom.getEl('status_txt').textContent, /удалён|deleted/i);
+});
+
+test('47b. A poll arriving during first-check auto-load does not load the active project twice', async t => {
+  let projectFetches = 0;
+  let resolveProject = null;
+  let deferProject = false;
+  let targetProject = null;
+  let state = { active: false, id: '', revision: 0 };
+  const { api } = createEditorFixture(t, { fetch: async url => {
+    if (url.startsWith('/api/sound/graph/state')) return Object.assign({ ok: true }, state);
+    if (url.startsWith('/api/sound/graph/project')) {
+      projectFetches += 1;
+      if (deferProject) { deferProject = false; return await new Promise(resolve => { resolveProject = resolve; }); }
+      return { ok: true, revision: 5, project: { id: 'target', name: 'Target', editor: { project: targetProject } } };
+    }
+    if (url.startsWith('/api/sound-files')) return { ok: true, files: [] };
+    if (url.startsWith('/api/func-map')) return { ok: true, binds: [] };
+    if (url.startsWith('/api/aux/cfg')) return { ok: true, aux: [] };
+    return { ok: true };
+  } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  targetProject = JSON.parse(JSON.stringify(api.project()));
+  targetProject.id = 'target'; targetProject.name = 'Target';
+  api.setProject(Object.assign({}, api.project(), { id: 'stale_draft', name: 'Stale draft' }));
+  state = { active: true, id: 'target', revision: 5 };
+  api.resetAutoLoad();
+  deferProject = true;
+  const p1 = api.refreshStatus();
+  await waitFor(() => !!resolveProject);
+  const p2 = api.refreshStatus();
+  await p2;
+  assert.equal(projectFetches, 1, 'the overlapping poll did not start another auto-load');
+  assert.equal(api.project().id, 'stale_draft', 'the project load is still in flight');
+  resolveProject({ ok: true, revision: 5, project: { id: 'target', name: 'Target', editor: { project: targetProject } } });
+  await p1;
+  assert.equal(api.project().id, 'target');
+  assert.equal(api.stateProbe().activeProjectId, 'target');
+  await api.refreshStatus();
+  assert.equal(projectFetches, 1, 'the following poll does not repeat the auto-load');
 });

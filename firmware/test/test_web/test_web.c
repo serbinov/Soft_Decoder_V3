@@ -3006,7 +3006,8 @@ static void test_audio_pack_upload_rolls_back_when_scheme_fails(void)
     mock_graph_assets_err = ESP_ERR_INVALID_ARG;
     reset_resp();
     TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
-    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_EQUAL_STRING("400 Bad Request", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":false"));
     TEST_ASSERT_EQUAL_UINT32(0, mock_graph_save_calls);
     TEST_ASSERT_EQUAL_UINT32(0, mock_graph_select_calls);
     TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
@@ -3018,11 +3019,14 @@ static void test_audio_pack_upload_rolls_back_when_scheme_fails(void)
     req = make_req(n);
     reset_resp();
     TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
-    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_EQUAL_STRING("500 Internal Server Error", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "embedded scheme select failed"));
     TEST_ASSERT_EQUAL_UINT32(1, mock_graph_save_calls);
     TEST_ASSERT_EQUAL_UINT32(1, mock_graph_select_calls);
-    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
-    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/new.wav"));
+    /* The library transaction is already committed when the scheme is
+     * installed, so the new sounds stay and the old backup is gone. */
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/new.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/old.wav"));
 }
 
 static void test_audio_upload_guards(void)
@@ -3880,7 +3884,7 @@ static void test_project_output_mapping_requires_schema_marker(void)
     const char *marked =
         "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
         "\"bindTuples\":[\"0:9:0:0:0:0:0:0:0:0\"],\"auxCfg\":[]}}}}";
-    TEST_ASSERT_TRUE(web_func_apply_project_outputs(marked, strlen(marked)));
+    TEST_ASSERT_FALSE(web_func_apply_project_outputs(marked, strlen(marked)));
     TEST_ASSERT_EQUAL_UINT32(1, s_func_bind_count);
     TEST_ASSERT_EQUAL_UINT8(0, s_func_bind[0].target_id);
     TEST_ASSERT_EQUAL_UINT8(0, s_aux_cfg[0].level);
@@ -3906,8 +3910,16 @@ static void test_project_output_mapping_empty_and_invalid(void)
     const char *bad =
         "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
         "\"bindTuples\":[\"1:1:99\"],\"auxCfg\":[]}}}}";
-    TEST_ASSERT_TRUE(web_func_apply_project_outputs(bad, strlen(bad)));
+    TEST_ASSERT_FALSE(web_func_apply_project_outputs(bad, strlen(bad)));
     TEST_ASSERT_EQUAL_UINT32(0, s_func_bind_count);
+
+    bool has_mapping = true;
+    TEST_ASSERT_TRUE(web_func_project_outputs_valid(empty, strlen(empty), &has_mapping));
+    TEST_ASSERT_TRUE(has_mapping);
+    TEST_ASSERT_FALSE(web_func_project_outputs_valid(bad, strlen(bad), &has_mapping));
+    const char *legacy = "{\"editor\":{}}";
+    TEST_ASSERT_TRUE(web_func_project_outputs_valid(legacy, strlen(legacy), &has_mapping));
+    TEST_ASSERT_FALSE(has_mapping);
 }
 
 static void test_output_mapping_sync_from_active_project(void)
@@ -6456,6 +6468,13 @@ static const char graph_fixture[] =
     "\"states\":[{\"id\":\"off\",\"name\":\"Off\",\"file\":\"\",\"loop\":false,\"volume\":100,\"rate\":1000}],"
     "\"transitions\":[],\"effects\":[],\"assets\":[],\"editor\":{\"zoom\":1}}";
 
+static const char invalid_mapping_graph_fixture[] =
+    "{\"format\":\"sound-graph\",\"schemaVersion\":1,\"id\":\"demo\",\"name\":\"Demo\","
+    "\"engine\":{\"entry\":\"off\",\"fn\":1},\"hysteresis\":3,"
+    "\"states\":[{\"id\":\"off\",\"name\":\"Off\",\"file\":\"\",\"loop\":false,\"volume\":100,\"rate\":1000}],"
+    "\"transitions\":[],\"effects\":[],\"assets\":[],"
+    "\"editor\":{\"outputMapVersion\":1,\"bindTuples\":[\"0:9:0:0:0:0:0:0:0:0\"],\"auxCfg\":[]}}";
+
 static const char invalid_graph_fixture[] =
     "{\"format\":\"sound-graph\",\"schemaVersion\":1,\"id\":\"demo\",\"name\":\"Demo\","
     "\"engine\":{\"entry\":\"missing\",\"fn\":1},\"hysteresis\":3,"
@@ -6632,6 +6651,22 @@ static void seed_graph(void)
     set_query("id=demo&revision=1");
 }
 
+
+static void test_graph_apply_rejects_invalid_output_mapping(void)
+{
+    seed_graph();
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s", invalid_mapping_graph_fixture);
+    mock_graph_revision = 1;
+    set_query("id=demo&revision=1");
+    reset_resp();
+    httpd_req_t req = graph_request(graph_apply_post, NULL);
+    TEST_ASSERT_EQUAL(ESP_OK, mutation_dispatch(&req));
+    TEST_ASSERT_EQUAL_STRING("400 Bad Request", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "invalid project output mapping"));
+    TEST_ASSERT_EQUAL_UINT32(0, mock_graph_select_calls);
+    TEST_ASSERT_EQUAL_UINT32(0, mock_graph_commit_calls);
+}
+
 static void test_graph_save_validate_do_not_actuate(void)
 {
     set_query("id=demo&expectedRevision=0");
@@ -6778,6 +6813,12 @@ static void test_graph_apply_motion_and_transaction_failures(void)
     TEST_ASSERT_EQUAL(ESP_OK, mutation_dispatch(&req));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "motor must be stopped"));
     TEST_ASSERT_EQUAL_UINT32(0, mock_motor_emergency_stop_calls);
+    /* A bench test owns the bridge even though target/applied are zero. */
+    mock_motor_applied_speed = 0; mock_motor_test_active = true; reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, mutation_dispatch(&req));
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "motor must be stopped"));
+    mock_motor_test_active = false;
     mock_motor_applied_speed = 0; mock_graph_prepare_err = ESP_ERR_NO_MEM; reset_resp();
     TEST_ASSERT_EQUAL(ESP_OK, mutation_dispatch(&req));
     TEST_ASSERT_EQUAL_STRING("503 Service Unavailable", mock_resp_status);
@@ -7618,6 +7659,7 @@ int main(void)
     RUN_TEST(test_graph_exact_max_body_and_trailing_json);
     RUN_TEST(test_graph_maintenance_and_binding_mutation_guards);
     RUN_TEST(test_graph_apply_motion_and_transaction_failures);
+    RUN_TEST(test_graph_apply_rejects_invalid_output_mapping);
     RUN_TEST(test_graph_delete_project);
     RUN_TEST(test_graph_reference_post);
     RUN_TEST(test_graph_capabilities_match_firmware_limits);

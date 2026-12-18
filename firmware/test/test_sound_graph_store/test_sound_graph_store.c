@@ -19,7 +19,9 @@
 
 static int injected_rename(const char *from, const char *to);
 static int injected_sync(int fd);
+static int injected_remove(const char *path);
 #define rename injected_rename
+#define remove injected_remove
 #ifdef _WIN32
 #define _commit injected_sync
 #else
@@ -27,6 +29,7 @@ static int injected_sync(int fd);
 #endif
 #include "../../components/sound/src/sound_graph_store.c"
 #undef rename
+#undef remove
 #ifdef _WIN32
 #undef _commit
 #else
@@ -37,6 +40,8 @@ static int injected_sync(int fd);
 static char root[256];
 static int leases, sync_calls, rename_calls, fail_sync, fail_rename;
 static bool blocked, mounted, audio_failure, native_rename_mode;
+static const char *fail_remove_match;
+static bool fail_remove_hit;
 
 bool storage_is_mounted(void) { return mounted; }
 const char *storage_get_root(void) { return root; }
@@ -79,6 +84,18 @@ static int injected_rename(const char *from, const char *to)
     return rename(from, to);
 #endif
 }
+/* Fail one matching unlink without touching the file, like an OS error. */
+static int injected_remove(const char *path)
+{
+    TEST_ASSERT_GREATER_THAN_INT(0, leases);
+    if (fail_remove_match != NULL && !fail_remove_hit &&
+        strstr(path, fail_remove_match) != NULL) {
+        fail_remove_hit = true;
+        errno = EIO;
+        return -1;
+    }
+    return remove(path);
+}
 
 static void clean_dir(const char *path)
 {
@@ -101,6 +118,7 @@ void setUp(void)
     TEST_RMDIR(root); TEST_MKDIR(root); TEST_MKDIR(p);
     leases = sync_calls = rename_calls = fail_sync = fail_rename = 0;
     blocked = audio_failure = native_rename_mode = false; mounted = true;
+    fail_remove_match = NULL; fail_remove_hit = false;
     atomic_flag_clear(&s_store_busy);
 }
 void tearDown(void)
@@ -131,6 +149,16 @@ static char *fixture(const char *id, const char *file, const sg_asset_t *asset)
              "\"assets\":[%s],\"editor\":{\"viewport\":{\"x\":1.234,\"y\":-23,\"zoom\":0.75},"
              "\"note\":\"opaque metadata\",\"nested\":[true,null,{\"color\":\"blue\"}]}} \n",
              id, id, file, manifest);
+    return json;
+}
+/* Same document with an invalid engine entry: structurally parseable (a draft)
+ * but semantically invalid. */
+static char *invalid_entry_fixture(const char *id, const char *file, const sg_asset_t *asset)
+{
+    char *json = fixture(id, file, asset);
+    char *entry = strstr(json, "\"entry\":\"off\"");
+    TEST_ASSERT_NOT_NULL(entry);
+    memcpy(entry + strlen("\"entry\":\""), "bad", 3);
     return json;
 }
 static void write_bytes(const char *name, const void *data, size_t n)
@@ -445,6 +473,64 @@ static void test_reference_scan_can_exclude_bundled_project(void)
     free(a); free(b);
 }
 
+static void test_draft_latest_is_listed_and_reference_scanned(void)
+{
+    make_wav();
+    sg_asset_t asset;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_asset_inspect("loop.wav", &asset, NULL));
+    char *valid = fixture("drafty", "loop.wav", &asset);
+    uint32_t valid_rev = save_json("drafty", 0, valid);
+    TEST_ASSERT_EQUAL_UINT32(1, valid_rev);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_select("drafty", valid_rev));
+
+    /* An invalid editor draft becomes .latest: structurally readable, but
+     * sg_validate() rejects its engine entry. */
+    char *draft = invalid_entry_fixture("drafty", "loop.wav", &asset);
+    uint32_t draft_rev = 0;
+    sg_diagnostic_t diag = {0};
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_save_draft("drafty", valid_rev, draft,
+                                                      strlen(draft), &draft_rev, &diag));
+    TEST_ASSERT_EQUAL_UINT32(2, draft_rev);
+    assert_read("drafty", 0, draft_rev, draft);
+
+    /* The draft must stay visible in the project list. */
+    sg_store_descriptor_t list[4]; size_t count = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_list(list, 4, &count));
+    TEST_ASSERT_EQUAL_UINT(1, count);
+    TEST_ASSERT_EQUAL_STRING("drafty", list[0].id);
+    TEST_ASSERT_EQUAL_STRING("Project drafty", list[0].name);
+    TEST_ASSERT_EQUAL_UINT32(draft_rev, list[0].revision);
+
+    /* File-reference scans must see the draft's assets and keep working. */
+    bool referenced = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced("loop.wav", &referenced));
+    TEST_ASSERT_TRUE(referenced);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced("other.wav", &referenced));
+    TEST_ASSERT_FALSE(referenced);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced_except("drafty", "loop.wav", &referenced));
+    TEST_ASSERT_FALSE(referenced);
+
+    /* Refusing to select/apply an invalid draft keeps the valid selection. */
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, sg_store_select("drafty", draft_rev));
+    char id[SG_ID_CAP]; uint32_t selected_rev = 0; bool selected = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &selected_rev, &selected));
+    TEST_ASSERT_TRUE(selected);
+    TEST_ASSERT_EQUAL_STRING("drafty", id);
+    TEST_ASSERT_EQUAL_UINT32(valid_rev, selected_rev);
+
+    /* Simulate an old selection record pointing at the draft: the selected
+     * revision scan must also stay draft-tolerant and protect its files. */
+    TEST_ASSERT_EQUAL_INT(ESP_OK, enter());
+    TEST_ASSERT_EQUAL_INT(ESP_OK, selection_write("graph drafty 2\n"));
+    leave();
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced("loop.wav", &referenced));
+    TEST_ASSERT_TRUE(referenced);
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_ARG, sg_store_select("drafty", draft_rev));
+    /* A valid revision can still be selected afterwards. */
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_select("drafty", valid_rev));
+    free(valid); free(draft);
+}
+
 static void test_retention_keeps_latest_and_selected(void)
 {
     char *json = fixture("a", "", NULL);
@@ -490,6 +576,110 @@ static void test_delete_project_and_selection(void)
     TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_list(list, 2, &count));
     TEST_ASSERT_EQUAL_UINT(0, count);
     free(a); free(b);
+}
+
+static void test_delete_failure_restores_selection(void)
+{
+    char *a1 = fixture("a", "", NULL);
+    char *a2 = fixture("a", "", NULL);
+    char *a3 = fixture("a", "", NULL);
+    *strstr(a2, "opaque") = 'O';
+    *strstr(a3, "opaque") = 'P';
+    char *b = fixture("b", "", NULL);
+    save_json("a", 0, a1);
+    save_json("a", 1, a2);
+    save_json("a", 2, a3);
+    save_json("b", 0, b);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_select("a", 1));
+
+    /* Simulate an unlink failure on the middle revision. The selected and
+     * latest revisions must survive, and the captured selection must be
+     * restored instead of silently leaving boot on legacy. */
+    fail_remove_match = "a.2.json";
+    fail_remove_hit = false;
+    bool was_selected = true;
+    TEST_ASSERT_EQUAL_INT(ESP_FAIL, sg_store_delete("a", &was_selected));
+    TEST_ASSERT_TRUE(fail_remove_hit);
+    TEST_ASSERT_FALSE(was_selected);
+    fail_remove_match = NULL;
+
+    char id[SG_ID_CAP]; uint32_t rev = 0; bool selected = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &rev, &selected));
+    TEST_ASSERT_TRUE(selected);
+    TEST_ASSERT_EQUAL_STRING("a", id);
+    TEST_ASSERT_EQUAL_UINT32(1, rev);
+    assert_read("a", 1, 1, a1);
+    sg_store_descriptor_t list[2]; size_t count = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_list(list, 2, &count));
+    TEST_ASSERT_EQUAL_UINT(2, count);
+    bool found_a = false, found_b = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!strcmp(list[i].id, "a")) {
+            found_a = true;
+            TEST_ASSERT_EQUAL_UINT32(3, list[i].revision);
+        }
+        if (!strcmp(list[i].id, "b")) { found_b = true; }
+    }
+    TEST_ASSERT_TRUE(found_a);
+    TEST_ASSERT_TRUE(found_b);
+
+    /* A failed switch to legacy must not delete files or report a change. */
+    fail_rename = rename_calls + 1;
+    was_selected = true;
+    TEST_ASSERT_NOT_EQUAL(ESP_OK, sg_store_delete("a", &was_selected));
+    TEST_ASSERT_FALSE(was_selected);
+    fail_rename = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &rev, &selected));
+    TEST_ASSERT_TRUE(selected);
+    TEST_ASSERT_EQUAL_STRING("a", id);
+    TEST_ASSERT_EQUAL_UINT32(1, rev);
+    assert_read("a", 1, 1, a1);
+
+    /* Retrying after the failure completes the delete and switches selection. */
+    was_selected = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_delete("a", &was_selected));
+    TEST_ASSERT_TRUE(was_selected);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &rev, &selected));
+    TEST_ASSERT_FALSE(selected);
+    char *out = NULL; size_t len = 0; uint32_t actual = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, sg_store_read("a", 0, &out, &len, &actual));
+    free(a1); free(a2); free(a3); free(b);
+}
+
+static void test_delete_latest_failure_keeps_selected_revision(void)
+{
+    char *c1 = fixture("c", "", NULL);
+    char *c2 = fixture("c", "", NULL);
+    *strstr(c2, "opaque") = 'C';
+    save_json("c", 0, c1);
+    save_json("c", 1, c2);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_select("c", 1));
+
+    /* Unlink failure on the newest revision (not selected): the older
+     * selected revision must survive and the selection must be restored. */
+    fail_remove_match = "c.2.json";
+    fail_remove_hit = false;
+    bool was_selected = true;
+    TEST_ASSERT_EQUAL_INT(ESP_FAIL, sg_store_delete("c", &was_selected));
+    TEST_ASSERT_TRUE(fail_remove_hit);
+    TEST_ASSERT_FALSE(was_selected);
+    fail_remove_match = NULL;
+
+    char id[SG_ID_CAP]; uint32_t rev = 0; bool selected = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &rev, &selected));
+    TEST_ASSERT_TRUE(selected);
+    TEST_ASSERT_EQUAL_STRING("c", id);
+    TEST_ASSERT_EQUAL_UINT32(1, rev);
+    assert_read("c", 1, 1, c1);
+
+    /* Retrying removes the remaining revisions and switches to legacy. */
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_delete("c", &was_selected));
+    TEST_ASSERT_TRUE(was_selected);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &rev, &selected));
+    TEST_ASSERT_FALSE(selected);
+    char *out = NULL; size_t len = 0; uint32_t actual = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_NOT_FOUND, sg_store_read("c", 0, &out, &len, &actual));
+    free(c1); free(c2);
 }
 static void test_missing_revision_fails_reference_scan(void)
 {
@@ -670,6 +860,41 @@ static void test_seed_default_accepts_non_terminated_blob(void)
     TEST_ASSERT_EQUAL_INT(ESP_OK, sg_assets_validate(graph, &diag));
     free(graph); free(out);
 }
+static void test_seed_default_skips_invalid_latest_draft(void)
+{
+    make_wav();
+    sg_asset_t asset;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_asset_inspect("loop.wav", &asset, NULL));
+    char *valid = fixture(SG_DEFAULT_PROJECT_ID, "loop.wav", &asset);
+    uint32_t valid_rev = save_json(SG_DEFAULT_PROJECT_ID, 0, valid);
+    char *draft = invalid_entry_fixture(SG_DEFAULT_PROJECT_ID, "loop.wav", &asset);
+    uint32_t draft_rev = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_save_draft(SG_DEFAULT_PROJECT_ID, valid_rev,
+                                                      draft, strlen(draft), &draft_rev, NULL));
+    TEST_ASSERT_EQUAL_UINT32(valid_rev + 1U, draft_rev);
+
+    /* Selection record absent while the newest revision is a draft: factory
+     * seeding must not select it, and installs the built-in copy instead. */
+    char *seed = fixture(SG_DEFAULT_PROJECT_ID, "loop.wav", NULL);
+    uint32_t new_rev = 0; bool seeded = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_seed_default(SG_DEFAULT_PROJECT_ID, seed,
+                                                        strlen(seed), &new_rev, &seeded));
+    TEST_ASSERT_TRUE(seeded);
+    TEST_ASSERT_EQUAL_UINT32(draft_rev + 1U, new_rev);
+
+    char id[SG_ID_CAP]; uint32_t selected_rev = 0; bool selected = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_selection(id, sizeof(id), &selected_rev, &selected));
+    TEST_ASSERT_TRUE(selected);
+    TEST_ASSERT_EQUAL_STRING(SG_DEFAULT_PROJECT_ID, id);
+    TEST_ASSERT_EQUAL_UINT32(new_rev, selected_rev);
+    char *out = NULL; size_t out_len = 0; uint32_t actual = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_read(SG_DEFAULT_PROJECT_ID, 0, &out, &out_len, &actual));
+    TEST_ASSERT_EQUAL_UINT32(new_rev, actual);
+    sg_graph_t *graph = malloc(sizeof(*graph)); sg_diagnostic_t diag = {0};
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_parse(out, out_len, graph, &diag));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_assets_validate(graph, &diag));
+    free(graph); free(out); free(valid); free(draft); free(seed);
+}
 int main(void)
 {
     UNITY_BEGIN();
@@ -691,8 +916,11 @@ int main(void)
     RUN_TEST(test_invalid_wav_and_paths);
     RUN_TEST(test_historical_references_and_fail_closed);
     RUN_TEST(test_reference_scan_can_exclude_bundled_project);
+    RUN_TEST(test_draft_latest_is_listed_and_reference_scanned);
     RUN_TEST(test_retention_keeps_latest_and_selected);
     RUN_TEST(test_delete_project_and_selection);
+    RUN_TEST(test_delete_failure_restores_selection);
+    RUN_TEST(test_delete_latest_failure_keeps_selected_revision);
     RUN_TEST(test_missing_revision_fails_reference_scan);
     RUN_TEST(test_zero_duration_and_malformed_wav_chunks);
     RUN_TEST(test_reference_and_revision_scan_bounds);
@@ -700,5 +928,6 @@ int main(void)
     RUN_TEST(test_native_atomic_pointer_replacement);
     RUN_TEST(test_seed_default_builds_manifest_and_defers_to_saved_project);
     RUN_TEST(test_seed_default_accepts_non_terminated_blob);
+    RUN_TEST(test_seed_default_skips_invalid_latest_draft);
     return UNITY_END();
 }

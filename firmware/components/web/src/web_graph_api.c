@@ -255,8 +255,14 @@ esp_err_t graph_apply_post(httpd_req_t *req)
     sg_graph_t *graph = malloc(sizeof(*graph)); sg_diagnostic_t diag = {0};
     if (graph == NULL) return graph_result_error(req, ESP_ERR_NO_MEM);
     sound_graph_prepared_t *prepared = NULL;
+    bool has_mapping = false, mapping_failed = false;
     esp_err_t err = sg_store_read(id, revision, &json, &len, &actual);
     if (err == ESP_OK) err = sg_parse(json, len, graph, &diag);
+    if (err == ESP_OK && !web_func_project_outputs_valid(json, len, &has_mapping)) {
+        free(json);
+        free(graph);
+        return graph_error(req, "400 Bad Request", "invalid project output mapping");
+    }
     /* Keep json until the mapping is applied: editor.project.editor carries
      * the F-key/AUX outputs that belong to this project. */
     /* Reserve after preparation so validation/OOM never disturbs live audio. */
@@ -288,7 +294,9 @@ esp_err_t graph_apply_post(httpd_req_t *req)
     sound_graph_prepared_free(prepared); free(graph);
     /* Apply the project's F-key/AUX mapping while maintenance still blocks
      * concurrent binding edits; outputs are re-evaluated after the window. */
-    if (err == ESP_OK && conflict == NULL) (void)web_func_apply_project_outputs(json, len);
+    if (err == ESP_OK && conflict == NULL && has_mapping) {
+        if (!web_func_apply_project_outputs(json, len)) mapping_failed = true;
+    }
     if (lease) storage_access_end();
     if (maintenance) web_maintenance_end();
     if (err == ESP_OK && conflict == NULL) web_func_reapply_outputs();
@@ -296,6 +304,7 @@ esp_err_t graph_apply_post(httpd_req_t *req)
     if (conflict != NULL) return graph_error(req, "409 Conflict", conflict);
     if (err != ESP_OK && diag.message[0] && err != ESP_ERR_NO_MEM && err != ESP_ERR_TIMEOUT) return graph_diagnostic_response(req, &diag, false);
     if (err != ESP_OK) return graph_result_error(req, err);
+    if (mapping_failed) return graph_error(req, "500 Internal Server Error", "output mapping apply failed");
     return send_json(req, "{\"ok\":true}");
 }
 
@@ -317,6 +326,7 @@ esp_err_t graph_reference_post(httpd_req_t *req)
     size_t json_len = 0;
     uint32_t revision = 0, actual = 0;
     bool found = false;
+    bool has_mapping = false, mapping_invalid = false, mapping_failed = false;
 
     if (err == ESP_OK) {
         projects = calloc(SG_STORE_MAX_PROJECTS, sizeof(*projects));
@@ -340,6 +350,10 @@ esp_err_t graph_reference_post(httpd_req_t *req)
     }
     if (err == ESP_OK) err = sg_store_read(SG_DEFAULT_PROJECT_ID, revision, &json, &json_len, &actual);
     if (err == ESP_OK) err = sg_parse(json, json_len, graph, &diag);
+    if (err == ESP_OK && !web_func_project_outputs_valid(json, json_len, &has_mapping)) {
+        mapping_invalid = true;
+        err = ESP_ERR_INVALID_ARG;
+    }
     /* json stays alive for the project output mapping below. */
     if (err == ESP_OK) err = sg_assets_validate(graph, &diag);
     if (err == ESP_OK) err = sound_graph_prepare(graph, SG_DEFAULT_PROJECT_ID, actual, &prepared);
@@ -349,11 +363,14 @@ esp_err_t graph_reference_post(httpd_req_t *req)
         sound_graph_prime_functions(web_func_levels());
     }
     sound_graph_prepared_free(prepared); free(graph); free(projects);
-    if (err == ESP_OK) (void)web_func_apply_project_outputs(json, json_len);
+    if (err == ESP_OK && has_mapping) {
+        if (!web_func_apply_project_outputs(json, json_len)) mapping_failed = true;
+    }
     if (lease) storage_access_end();
     if (maintenance) web_maintenance_end();
     if (err == ESP_OK) web_func_reapply_outputs();
     free(json);
+    if (mapping_invalid) return graph_error(req, "400 Bad Request", "invalid project output mapping");
     if (err == ESP_ERR_NOT_FOUND) return graph_error(req, "404 Not Found", "default project not installed");
     if (err != ESP_OK) {
         ESP_LOGW(TAG_GRAPH, "reference install failed: %s", esp_err_to_name(err));
@@ -361,6 +378,7 @@ esp_err_t graph_reference_post(httpd_req_t *req)
             return graph_diagnostic_response(req, &diag, false);
         return graph_result_error(req, err);
     }
+    if (mapping_failed) return graph_error(req, "500 Internal Server Error", "output mapping apply failed");
     return send_json(req, "{\"ok\":true}");
 }
 
@@ -374,7 +392,13 @@ esp_err_t graph_project_delete_post(httpd_req_t *req)
     }
     bool was_selected = false;
     esp_err_t err = sg_store_delete(id, &was_selected);
-    if (err != ESP_OK) return graph_result_error(req, err);
+    /* Even a failed delete can have switched selection to legacy when the
+     * selected revision was already partially removed; never leave the runtime
+     * playing a graph that boot will not select. */
+    if (err != ESP_OK) {
+        if (was_selected) sound_graph_deactivate();
+        return graph_result_error(req, err);
+    }
     if (was_selected) sound_graph_deactivate();
     return send_json(req, "{\"ok\":true}");
 }

@@ -49,8 +49,9 @@ void motor_get_status(uint8_t *out_speed128, bool *out_forward);
 /* Actual ramped output (not the target): what the motor is doing right now.
  * The sound engine follows this so transitions match the real motion. */
 void motor_get_applied_speed(uint8_t *out_speed128, bool *out_forward);
-/* True when the motor is commanded to move (target) or still moving
- * (applied). Used by web write gates so a decelerating loco is not
+/* True when the motor is commanded to move (target), still moving (applied),
+ * or an active bench test owns the bridge (target/applied stay zero then).
+ * Used by web write gates so a decelerating loco or a bench drive is not
  * reconfigured. */
 bool motor_is_moving(void);
 
@@ -252,7 +253,7 @@ typedef struct {
     uint8_t cal_step;
     uint8_t applied_speed;
     uint32_t duty;
-    uint32_t duty_avg;        /* requested average before packet gating */
+    uint32_t duty_avg;        /* effective applied average (~1 s, includes coast/packet) */
     int32_t error;
     int32_t integral;
     int32_t corr;

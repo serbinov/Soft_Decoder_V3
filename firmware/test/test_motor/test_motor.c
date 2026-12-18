@@ -1,4 +1,4 @@
-﻿#include <unity.h>
+#include <unity.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +51,9 @@ static SemaphoreHandle_t test_mutex_create(void);
 #include "../../test_libs/teststubs/stubs.c"
 
 static uint32_t g_coast_calls;
+/* Optional simulated extra coast time (e.g. ADC conversion) added to the mock
+ * clock per esp_rom_delay_us call; zero keeps the legacy no-advance behavior. */
+static uint32_t g_coast_advance_us;
 static int g_mutex_create_calls;
 static int g_mutex_create_fail_at = -1;
 
@@ -74,6 +77,7 @@ static void test_coast_delay(uint32_t us)
 {
     ++g_coast_calls;
     esp_rom_delay_us(us);
+    if (g_coast_advance_us != 0U) mock_timer_now_us += (int64_t)g_coast_advance_us;
 }
 
 static void test_task_delay(TickType_t ticks)
@@ -570,6 +574,7 @@ void setUp(void)
     g_delay_hook = refresh_rail;
     g_create_hook = NULL;
     g_coast_calls = 0;
+    g_coast_advance_us = 0;
     g_check_reads = 0;
     g_delay_count = 0;
     g_save_error = ESP_OK;
@@ -835,6 +840,74 @@ static void test_feedback_loss_falls_back_without_stopping(void)
     motor_get_applied_speed(&applied, NULL);
     TEST_ASSERT_EQUAL_UINT8(63, applied);
     TEST_ASSERT_EQUAL_UINT32(speed_duty(63), mock_ledc_duty[LEDC_CHANNEL_0]);
+}
+
+/* The old "|| !s_bemf_valid" clause sampled every tick whenever BEMF was
+ * invalid, doubling the coast loss with a 2 ms window. Sampling must stay on
+ * the settle-window cadence and the reported average must show the real
+ * effective duty. */
+static void test_motor_runtime_invalid_bemf_keeps_sample_cadence(void)
+{
+    set_stored_curve();
+    s_bemf_settle_us = 2000U;
+    bemf_reset_tracking();
+    g_adc_hook = zero_bemf_adc;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(50U, true));
+    uint32_t coast_before = g_coast_calls;
+    for (unsigned i = 0U; i < 20U; ++i) motor_tick();
+    uint32_t samples = g_coast_calls - coast_before;
+    g_adc_hook = NULL;
+    s_bemf_settle_us = BEMF_SETTLE_US;
+
+    /* One 2 ms window per 20 ms, not per 10 ms tick. */
+    TEST_ASSERT_EQUAL_UINT32(10U, samples);
+    TEST_ASSERT_FALSE(s_bemf_acquired);
+    TEST_ASSERT_EQUAL_UINT32(speed_duty(50U), s_last_duty_req);
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    /* 10 * 2 ms coast over 200 ms -> 90 % effective duty (404 -> 363.6). */
+    TEST_ASSERT_EQUAL_UINT32(364U, d.duty_avg);
+}
+
+/* BEMF loss is declared in ticks, not samples: the 2 ms window samples every
+ * 20 ms, so a sample-based counter would stretch the fallback to ~400 ms and
+ * a 20 ms window to seconds. */
+static void test_motor_bemf_loss_times_out_in_ticks(void)
+{
+    set_stored_curve();
+    s_bemf_settle_us = 2000U;
+    bemf_reset_tracking();
+    g_adc_hook = duty_bemf_adc;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(63U, true));
+    for (unsigned i = 0U; i < 8U; ++i) motor_tick();
+    TEST_ASSERT_TRUE(s_bemf_acquired);
+    TEST_ASSERT_TRUE(s_bemf_valid);
+
+    g_adc_hook = zero_bemf_adc;
+    uint32_t coast_before = g_coast_calls;
+    for (unsigned i = 0U; i < 5U; ++i) motor_tick();
+    TEST_ASSERT_TRUE(s_bemf_acquired);
+    unsigned ticks = 5U;
+    while (s_bemf_acquired && ticks < BEMF_LOSS_TICKS + 10U) {
+        motor_tick();
+        ++ticks;
+    }
+    uint32_t samples = g_coast_calls - coast_before;
+    g_adc_hook = NULL;
+    s_bemf_settle_us = BEMF_SETTLE_US;
+
+    TEST_ASSERT_FALSE(s_bemf_acquired);
+    TEST_ASSERT_TRUE(ticks >= BEMF_LOSS_TICKS);
+    TEST_ASSERT_TRUE(ticks <= BEMF_LOSS_TICKS + 2U);
+    /* While invalid the cadence stays at half the tick rate (10 of 21), not
+     * one window per tick. */
+    TEST_ASSERT_TRUE(samples > 0U);
+    TEST_ASSERT_TRUE(samples * 2U <= ticks + 1U);
+    TEST_ASSERT_TRUE(samples * 2U + 2U >= ticks);
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    TEST_ASSERT_TRUE(d.open_loop_fallback);
+    TEST_ASSERT_EQUAL_UINT32(speed_duty(63U), d.duty);
 }
 
 static void test_bemf_above_ceiling_is_rejected(void)
@@ -1675,6 +1748,25 @@ static void test_low_packets_reset_on_stop(void)
     TEST_ASSERT_FALSE(d.low_packet);
 }
 
+/* MOTOR_PACKET_DUTY=84 is a measured value, not a tuned constant. Pin it and
+ * its ~4.1 us high time so a casual edit cannot silently drop below the
+ * DRV8870 input filter or change the verified crawl behaviour. Raising it
+ * requires bench validation and updated comments in motor.c. */
+static void test_packet_duty_margin_is_pinned(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(84U, MOTOR_PACKET_DUTY);
+    const uint32_t period_ns = 1000000000U / LEDC_FREQ_HZ;
+    const uint32_t pulse_ns =
+        (uint32_t)(((uint64_t)MOTOR_PACKET_DUTY * period_ns) / LEDC_MAX);
+    /* Above the observed ~4.05 us turn-on threshold, below any unvalidated
+     * increase. */
+    TEST_ASSERT_TRUE(pulse_ns >= 4050U);
+    TEST_ASSERT_TRUE(pulse_ns <= 4200U);
+    /* One packet decision per 10 ms tick -> 100 Hz pulse bursts. */
+    TEST_ASSERT_EQUAL_UINT32(10U, MOTOR_TICK_MS);
+    TEST_ASSERT_EQUAL_UINT32(100U, 1000U / MOTOR_TICK_MS);
+}
+
 /* ---- added coverage tests ------------------------------------------- */
 
 static void test_adc_config_channel_rejects_bad_gpio(void)
@@ -1886,6 +1978,44 @@ static void test_motor_is_moving_reports_target_or_applied(void)
     TEST_ASSERT_FALSE(motor_is_moving());
 }
 
+/* A bench test drives the bridge while target/applied speed stay 0 (sound/UI
+ * stay idle); motor_is_moving() must still report it so stopped-motor gates
+ * reject conflicting config writes. */
+static void test_motor_is_moving_covers_bench_test(void)
+{
+    TEST_ASSERT_FALSE(motor_is_moving());
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 1000U));
+    TEST_ASSERT_TRUE(motor_is_moving());
+    motor_tick();
+    TEST_ASSERT_TRUE(motor_is_moving());
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    motor_emergency_stop();
+    motor_tick();
+    TEST_ASSERT_FALSE(motor_is_moving());
+    TEST_ASSERT_FALSE(motor_test_info(NULL, NULL, NULL));
+}
+
+/* With BEMF control off, only the slow diagnostic window coasts the bridge
+ * (5 x 1 ms per second). The reported average must include that 0.5 % loss
+ * instead of echoing the requested duty. */
+static void test_motor_runtime_duty_avg_includes_diag_coast(void)
+{
+    motor_set_bemf_enabled(false);
+    s_bemf_diag_div = 0U;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(50U, true));
+    for (unsigned i = 0U; i < 100U; ++i) motor_tick();
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    TEST_ASSERT_EQUAL_UINT32(404U, d.duty);
+    TEST_ASSERT_EQUAL_UINT32(402U, d.duty_avg); /* 404 * 0.995 = 401.98 -> 402 */
+    TEST_ASSERT_EQUAL_UINT32(404U, s_last_duty_req);
+    motor_stop();
+    motor_tick();
+    motor_bemf_diag(&d);
+    TEST_ASSERT_EQUAL_UINT32(0U, d.duty_avg);
+    motor_set_bemf_enabled(true);
+}
+
 static void test_motor_test_duty_validation(void)
 {
     bool saved_init = s_init;
@@ -1938,7 +2068,8 @@ static void test_motor_test_mode_tick_drives_open_loop(void)
     TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_1]);
     TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
     TEST_ASSERT_EQUAL_UINT8(0U, s_applied_speed);
-    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_avg);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_req);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_duty_avg_out);
     TEST_ASSERT_FALSE(s_low_packet_active);
     TEST_ASSERT_TRUE(motor_test_info(NULL, NULL, NULL));
 
@@ -1992,6 +2123,152 @@ static void test_motor_test_mode_deadline_and_inhibit_stop(void)
     TEST_ASSERT_FALSE(s_test_active);
     TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
     s_inhibited = false;
+}
+
+/* dutyAvg must report the effective applied duty: the 200 ms BEMF sample
+ * window costs real coast time while s_last_duty_req keeps the requested
+ * value used by the BEMF plausibility envelope. */
+static void test_motor_test_duty_average_reports_coast_loss(void)
+{
+    /* Default 1 ms window: 5 windows/s -> 0.5 % loss (300 -> 298.5 -> 299). */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 5000U));
+    for (unsigned i = 0U; i < 100U; ++i) motor_tick();
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_req);
+    TEST_ASSERT_EQUAL_UINT32(300U, d.duty);
+    TEST_ASSERT_EQUAL_UINT32(299U, d.duty_avg);
+
+    /* 5 ms window every 200 ms: 25 ms coast/s -> 2.5 % loss (300 -> 292.5). */
+    s_bemf_settle_us = 5000U;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 5000U));
+    for (unsigned i = 0U; i < 100U; ++i) motor_tick();
+    motor_bemf_diag(&d);
+    TEST_ASSERT_EQUAL_UINT32(300U, d.duty);
+    TEST_ASSERT_EQUAL_UINT32(293U, d.duty_avg);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_req);
+    s_bemf_settle_us = BEMF_SETTLE_US;
+
+    motor_emergency_stop();
+    motor_tick();
+    motor_bemf_diag(&d);
+    TEST_ASSERT_EQUAL_UINT32(0U, d.duty_avg);
+}
+
+/* The coast is measured, not assumed: extra ADC/processing time beyond the
+ * configured settle is charged against the effective duty as well. */
+static void test_motor_test_duty_average_uses_measured_coast(void)
+{
+    g_coast_advance_us = 1500U; /* 1 ms settle + 0.5 ms ADC overhead */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 5000U));
+    for (unsigned i = 0U; i < 100U; ++i) motor_tick();
+    g_coast_advance_us = 0U;
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    /* 5 x 1.5 ms = 7.5 ms coast per second -> 300 * 0.9925 = 297.75 -> 298. */
+    TEST_ASSERT_EQUAL_UINT32(298U, d.duty_avg);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_req);
+    motor_emergency_stop();
+}
+
+/* Expiry, duty=0, emergency and inhibit must drop both the low-packet active
+ * flag and the partial accumulator, so the next drive starts clean. */
+static void test_motor_test_duty_low_packet_state_cleared(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(40U, true, 1000U));
+    motor_tick();
+    TEST_ASSERT_TRUE(s_low_packet_active);
+    TEST_ASSERT_EQUAL_UINT16(40U, s_low_packet_acc);
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+
+    s_test_deadline_us = esp_timer_get_time() - 1;
+    motor_tick();
+    TEST_ASSERT_FALSE(s_test_active);
+    TEST_ASSERT_FALSE(s_low_packet_active);
+    TEST_ASSERT_EQUAL_UINT16(0U, s_low_packet_acc);
+    motor_bemf_diag_t d;
+    motor_bemf_diag(&d);
+    TEST_ASSERT_FALSE(d.low_packet);
+    TEST_ASSERT_EQUAL_UINT32(0U, d.duty_avg);
+
+    /* A fresh low-duty test starts with an empty accumulator: 40+40 < 84,
+     * so the first two ticks emit nothing and the third emits the packet. */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(40U, true, 1000U));
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL_UINT16(40U, s_low_packet_acc);
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL_UINT16(80U, s_low_packet_acc);
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(MOTOR_PACKET_DUTY, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL_UINT16(36U, s_low_packet_acc);
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL_UINT16(76U, s_low_packet_acc);
+    TEST_ASSERT_TRUE(s_low_packet_active);
+
+    /* duty=0 clears the state immediately, before the tick runs. */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(0U, true, 100U));
+    TEST_ASSERT_FALSE(s_test_active);
+    TEST_ASSERT_FALSE(s_low_packet_active);
+    TEST_ASSERT_EQUAL_UINT16(0U, s_low_packet_acc);
+    motor_bemf_diag(&d);
+    TEST_ASSERT_FALSE(d.low_packet);
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+
+    /* Emergency stop clears the packet telemetry before the next tick. */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(40U, true, 1000U));
+    motor_tick();
+    TEST_ASSERT_TRUE(s_low_packet_active);
+    motor_emergency_stop();
+    TEST_ASSERT_FALSE(s_test_active);
+    TEST_ASSERT_FALSE(s_low_packet_active);
+    TEST_ASSERT_EQUAL_UINT16(0U, s_low_packet_acc);
+
+    /* Inhibit clears it too. */
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(40U, true, 1000U));
+    motor_tick();
+    TEST_ASSERT_TRUE(s_low_packet_active);
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_inhibited(true));
+    TEST_ASSERT_FALSE(s_test_active);
+    TEST_ASSERT_FALSE(s_low_packet_active);
+    TEST_ASSERT_EQUAL_UINT16(0U, s_low_packet_acc);
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_inhibited(false));
+    motor_tick();
+}
+
+/* Starting a bench test must not swallow a queued stop that the tick has not
+ * consumed yet: the tick still performs control_reset() and then drives the
+ * test. */
+static void test_motor_test_duty_preserves_pending_stop(void)
+{
+    set_stored_curve();
+    s_pid_integral = 1234.0f;
+    s_applied_speed = 40U;
+    s_stop_requested = true;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 1000U));
+    TEST_ASSERT_TRUE(s_stop_requested);
+    TEST_ASSERT_TRUE(s_test_active);
+    motor_tick();
+    TEST_ASSERT_FALSE(s_stop_requested);
+    TEST_ASSERT_TRUE(s_test_active);
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL_UINT8(0U, s_applied_speed);
+    TEST_ASSERT_TRUE(s_pid_integral == 0.0f);
+    TEST_ASSERT_EQUAL_UINT32(300U, s_last_duty_req);
+
+    /* duty=0 keeps a queued stop as well and consumes it on the next tick. */
+    s_pid_integral = 777.0f;
+    s_stop_requested = true;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(0U, true, 100U));
+    TEST_ASSERT_TRUE(s_stop_requested);
+    motor_tick();
+    TEST_ASSERT_FALSE(s_stop_requested);
+    TEST_ASSERT_TRUE(s_pid_integral == 0.0f);
+    TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    motor_emergency_stop();
 }
 
 static void test_motor_tick_snapshot_failure_stops(void)
@@ -2346,6 +2623,30 @@ static void test_wave_capture_reports_no_samples(void)
     TEST_ASSERT_FALSE(s_sample_active);
 }
 
+/* Diagnostic bridge capture must not steal the bridge from an active bench
+ * test (web_bemf_api also rejects it via motor_is_moving()). */
+static void test_bridge_capture_busy_during_bench_test(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 1000U));
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+
+    uint16_t b1 = 99U, b2 = 99U;
+    motor_bemf_coast_read(&b1, &b2);
+    TEST_ASSERT_EQUAL_UINT16(0U, b1);
+    TEST_ASSERT_EQUAL_UINT16(0U, b2);
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+
+    motor_bemf_wave_point_t pts[2];
+    uint16_t count = 7U;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      motor_bemf_wave_capture(20U, 1U, pts, 2U, &count, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0U, count);
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_TRUE(s_test_active);
+    motor_emergency_stop();
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2369,6 +2670,8 @@ int main(void)
     RUN_TEST(test_factory_base_enables_bemf_sampling);
     RUN_TEST(test_valid_bemf_acquires_and_regulates);
     RUN_TEST(test_feedback_loss_falls_back_without_stopping);
+    RUN_TEST(test_motor_runtime_invalid_bemf_keeps_sample_cadence);
+    RUN_TEST(test_motor_bemf_loss_times_out_in_ticks);
     RUN_TEST(test_bemf_above_ceiling_is_rejected);
     RUN_TEST(test_saturated_rail_disables_correction_but_motor_runs);
     RUN_TEST(test_diag_reports_terminal_voltages);
@@ -2430,6 +2733,7 @@ int main(void)
     RUN_TEST(test_cal_apply_pid_write_failure_is_reported);
     RUN_TEST(test_low_duty_emits_packets);
     RUN_TEST(test_low_packets_reset_on_stop);
+    RUN_TEST(test_packet_duty_margin_is_pinned);
     RUN_TEST(test_adc_config_channel_rejects_bad_gpio);
     RUN_TEST(test_bemf_lock_without_mutex_fails);
     RUN_TEST(test_bemf_sample_window_lock_timeout);
@@ -2448,10 +2752,16 @@ int main(void)
     RUN_TEST(test_motor_init_task_failure);
     RUN_TEST(test_motor_set_speed_clears_test_mode);
     RUN_TEST(test_motor_is_moving_reports_target_or_applied);
+    RUN_TEST(test_motor_is_moving_covers_bench_test);
+    RUN_TEST(test_motor_runtime_duty_avg_includes_diag_coast);
     RUN_TEST(test_motor_test_duty_validation);
     RUN_TEST(test_motor_test_mode_tick_drives_open_loop);
     RUN_TEST(test_motor_test_duty_low_packets);
     RUN_TEST(test_motor_test_mode_deadline_and_inhibit_stop);
+    RUN_TEST(test_motor_test_duty_average_reports_coast_loss);
+    RUN_TEST(test_motor_test_duty_average_uses_measured_coast);
+    RUN_TEST(test_motor_test_duty_low_packet_state_cleared);
+    RUN_TEST(test_motor_test_duty_preserves_pending_stop);
     RUN_TEST(test_motor_tick_snapshot_failure_stops);
     RUN_TEST(test_cal_drive_control_timeout);
     RUN_TEST(test_cal_sample_limit_control_error);
@@ -2472,5 +2782,6 @@ int main(void)
     RUN_TEST(test_wave_capture_busy_during_calibration);
     RUN_TEST(test_wave_capture_samples_and_restores_drive);
     RUN_TEST(test_wave_capture_reports_no_samples);
+    RUN_TEST(test_bridge_capture_busy_during_bench_test);
     return UNITY_END();
 }

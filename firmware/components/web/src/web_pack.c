@@ -37,6 +37,37 @@ static bool pack_name_in_index(const audio_pack_entry_t *idx, size_t count,
     return false;
 }
 
+static int pack_index_for_name(const audio_pack_entry_t *idx, size_t count,
+                               const char *name)
+{
+    char base[WEB_LIB_NAME_MAX];
+    if (!web_lib_base_name(name, base, sizeof(base))) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (strcmp(idx[i].name, base) == 0) return (int)i;
+    }
+    return -1;
+}
+
+/* Byte-for-byte comparison used before replacing a WAV that another saved
+ * project still references. Such a replacement is only safe when the content
+ * is unchanged (the other project's manifest holds size/CRC of this file). */
+static bool pack_files_identical(const char *left, const char *right)
+{
+    FILE *a = fopen(left, "rb");
+    FILE *b = fopen(right, "rb");
+    bool same = a != NULL && b != NULL;
+    unsigned char ba[1024], bb[1024];
+    while (same) {
+        size_t na = fread(ba, 1, sizeof(ba), a);
+        size_t nb = fread(bb, 1, sizeof(bb), b);
+        if (na != nb || (na != 0U && memcmp(ba, bb, na) != 0)) same = false;
+        if (!same || na == 0U) break;
+    }
+    if (a != NULL) fclose(a);
+    if (b != NULL) fclose(b);
+    return same;
+}
+
 /* Remember the selected graph before a bundled scheme replaces it. Returns an
  * error if the selection cannot be read: a rollback must not guess and replace
  * a valid user selection with the legacy fallback. */
@@ -425,6 +456,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
             }
             if (got != scheme_len || memchr(scheme_json, '\0', scheme_len) != NULL) {
                 errmsg = "invalid embedded scheme";
+                errstatus = 400;
                 goto fail_tx;
             }
             scheme_json[scheme_len] = '\0';
@@ -434,6 +466,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
             if (sg_parse(scheme_json, scheme_len, scheme_graph, &sdiag) != ESP_OK ||
                 sg_validate(scheme_graph, &sdiag) != ESP_OK) {
                 errmsg = sdiag.message[0] ? "embedded scheme validation failed" : "invalid embedded scheme";
+                errstatus = 400;
                 goto fail_tx;
             }
             continue;
@@ -483,9 +516,41 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
     {
         const char *except_id = scheme_graph != NULL ? scheme_graph->id : NULL;
         for (size_t i = 0; i < ptx->old_count; ++i) {
-            if (pack_name_in_index(idx, ph.count, ptx->old_names[i])) continue;
             bool referenced = false;
             if (sg_store_file_referenced_except(except_id, ptx->old_names[i], &referenced) != ESP_OK) {
+                errmsg = "graph reference check failed";
+                goto fail_tx;
+            }
+            if (!referenced) continue;
+            int new_index = pack_index_for_name(idx, ph.count, ptx->old_names[i]);
+            if (new_index < 0) {
+                errmsg = "graph asset referenced by another saved project";
+                errstatus = 409;
+                goto fail_tx;
+            }
+            char old_path[192];
+            snprintf(old_path, sizeof(old_path), WEB_AUDIO_DIR "/%s", ptx->old_names[i]);
+            if (!pack_files_identical(old_path, ptx->files[new_index].staged)) {
+                /* Replacing the bytes would invalidate the other project's
+                 * manifest (size/CRC) on its next apply. */
+                errmsg = "graph asset would change while referenced by another saved project";
+                errstatus = 409;
+                goto fail_tx;
+            }
+        }
+        /* A project may reference a file that is currently absent from the
+         * library. Adding a same-named file with different bytes would make
+         * that project's manifest invalid as well; we cannot prove equality
+         * for a file that did not exist, so reject it conservatively. */
+        for (uint32_t i = 0; i < ph.count; ++i) {
+            if (idx[i].bits == AUDIO_PACK_BITS_SCHEME) continue;
+            char old_path[192];
+            snprintf(old_path, sizeof(old_path), WEB_AUDIO_DIR "/%s.wav", idx[i].name);
+            if (access(old_path, F_OK) == 0) continue;
+            char file_name[WEB_LIB_NAME_MAX];
+            snprintf(file_name, sizeof(file_name), "%s.wav", idx[i].name);
+            bool referenced = false;
+            if (sg_store_file_referenced_except(except_id, file_name, &referenced) != ESP_OK) {
                 errmsg = "graph reference check failed";
                 goto fail_tx;
             }
@@ -550,35 +615,25 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         goto fail_tx;
     }
 
-    /* The bundled scheme is part of the import transaction: validate and apply
-     * it before the volume sidecar is replaced. The old library backup is still
-     * present, so any failure here can roll the sounds back. */
+    /* Validate the bundled scheme before touching metadata; it is installed
+     * only after the library transaction has been committed, so a metadata or
+     * journal failure can never leave a new scheme selected over rolled-back
+     * WAV files. */
     bool scheme_applied = false;
     uint32_t scheme_rev = 0;
+    bool scheme_has_mapping = false;
     if (scheme_json != NULL && scheme_graph != NULL) {
         sg_diagnostic_t sdiag = {0};
         if (sg_assets_validate(scheme_graph, &sdiag) != ESP_OK) {
             errmsg = "embedded scheme does not match the pack";
+            errstatus = 400;
             goto fail_tx;
         }
-        if (sg_store_save_force(scheme_graph->id, scheme_json, scheme_len, &scheme_rev, &sdiag) != ESP_OK) {
-            errmsg = "embedded scheme save failed";
+        if (!web_func_project_outputs_valid(scheme_json, scheme_len, &scheme_has_mapping)) {
+            errmsg = "embedded scheme output mapping is invalid";
+            errstatus = 400;
             goto fail_tx;
         }
-        sound_graph_prepared_t *prepared = NULL;
-        if (sound_graph_prepare(scheme_graph, scheme_graph->id, scheme_rev, &prepared) != ESP_OK) {
-            sound_graph_prepared_free(prepared);
-            errmsg = "embedded scheme prepare failed";
-            goto fail_tx;
-        }
-        if (sg_store_select(scheme_graph->id, scheme_rev) != ESP_OK) {
-            sound_graph_prepared_free(prepared);
-            errmsg = "embedded scheme select failed";
-            goto fail_tx;
-        }
-        sound_graph_commit(prepared);
-        sound_graph_prime_functions(web_func_levels());
-        scheme_applied = true;
     }
 
     /* Per-file volumes are best-effort: a failure must not roll back an
@@ -629,11 +684,61 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
     }
     pack_tx_free(ptx);
     ptx = NULL;
+    /* Install the scheme only after the sounds/metadata/journal transaction is
+     * durably committed. This removes the old failure mode where metadata or
+     * COMMITTED-journal errors rolled the WAVs back while the new scheme had
+     * already become .latest/selected. */
+    bool scheme_failed = false;
+    if (scheme_json != NULL && scheme_graph != NULL) {
+        sg_diagnostic_t sdiag = {0};
+        sound_graph_prepared_t *prepared = NULL;
+        if (sg_store_save_force(scheme_graph->id, scheme_json, scheme_len, &scheme_rev, &sdiag) != ESP_OK) {
+            scheme_failed = true;
+            errmsg = "embedded scheme save failed";
+        } else if (sound_graph_prepare(scheme_graph, scheme_graph->id, scheme_rev, &prepared) != ESP_OK) {
+            sound_graph_prepared_free(prepared);
+            scheme_failed = true;
+            errmsg = "embedded scheme prepare failed";
+        } else if (sg_store_select(scheme_graph->id, scheme_rev) != ESP_OK) {
+            sound_graph_prepared_free(prepared);
+            scheme_failed = true;
+            errmsg = "embedded scheme select failed";
+        } else {
+            sound_graph_commit(prepared);
+            sound_graph_prime_functions(web_func_levels());
+            scheme_applied = true;
+        }
+        if (scheme_failed) {
+            ESP_LOGW(TAG_PACK, "PACK: scheme install failed after committed library: %s", errmsg);
+        }
+    }
+    bool mapping_applied = !scheme_has_mapping;
     if (scheme_applied) {
         /* The scheme carries its F-key/output/AUX mapping inside the editor
          * copy; apply it together with the graph so AUX works right away. */
-        (void)web_func_apply_project_outputs(scheme_json, scheme_len);
+        if (scheme_has_mapping && !web_func_apply_project_outputs(scheme_json, scheme_len)) {
+            ESP_LOGW(TAG_PACK, "PACK: embedded scheme output mapping was not applied");
+        } else {
+            mapping_applied = true;
+        }
         web_func_reapply_outputs();
+    } else {
+        mapping_applied = true;
+    }
+    if (scheme_failed) {
+        /* The sounds were already committed, so do not run the rollback; the
+         * scheme simply was not installed. Report the error explicitly. */
+        char err_json[256];
+        snprintf(err_json, sizeof(err_json),
+                 "{\"ok\":false,\"error\":\"%s\",\"files\":%lu,\"bytes\":%lu}",
+                 errmsg, (unsigned long)wav_count, (unsigned long)total_data);
+        free(scheme_json);
+        free(scheme_graph);
+        free(idx);
+        free(st);
+        free(buf);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, err_json);
     }
 
     ESP_LOGI(TAG_PACK, "PACK: %lu file(s), %lu bytes, scheme=%d",
@@ -644,10 +749,11 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
     if (scheme_applied && scheme_graph != NULL) {
         snprintf(json, sizeof(json),
                  "{\"ok\":true,\"files\":%lu,\"bytes\":%lu,\"scheme\":\"%s\",\"revision\":%lu,"
-                 "\"recovery_cleanup_pending\":%s}",
+                 "\"recovery_cleanup_pending\":%s,\"mappingApplied\":%s}",
                  (unsigned long)wav_count, (unsigned long)total_data,
                  scheme_graph->id, (unsigned long)scheme_rev,
-                 recovery_pending ? "true" : "false");
+                 recovery_pending ? "true" : "false",
+                 mapping_applied ? "true" : "false");
     } else {
         snprintf(json, sizeof(json),
                  "{\"ok\":true,\"files\":%lu,\"bytes\":%lu,\"recovery_cleanup_pending\":%s}",
@@ -669,10 +775,10 @@ fail_tx:
     free(idx);
     free(st);
     free(buf);
-    if (errstatus == 409) {
-        char json[128];
+    if (errstatus == 409 || errstatus == 400) {
+        char json[192];
         snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", errmsg);
-        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_status(req, errstatus == 409 ? "409 Conflict" : "400 Bad Request");
         return send_json(req, json);
     }
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, errmsg);

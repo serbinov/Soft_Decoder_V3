@@ -964,6 +964,7 @@ Host tests: `test/run_tests.ps1` green, `test/coverage.ps1` first-party 100 %.
 Новые — сверху.
 
 <!-- AUTO-LOG -->
+- 2026-12-18 (v0.33) — docs: correct review report commit references
 - 2026-12-18 (v0.33) — fix: close review findings across motor, editor, bindings and graph
 - 2026-12-18 (v0.33) — fix: restore project output mapping and live highlighting
 - 2026-11-25 (v0.33) — feat(web): modal export progress and scheme-only sound export

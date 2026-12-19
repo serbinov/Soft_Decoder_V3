@@ -943,6 +943,26 @@ static void test_web_apply_function_scheme_routes_to_sound(void)
     TEST_ASSERT_FALSE(mock_sound_last_state);
 }
 
+static void test_journal_sound_label_tracks_scheme_usage(void)
+{
+    s_func_map[3].aux_mask = SETTINGS_FUNC_OUT_AUX1;
+    s_motion_initialized = true;
+    s_motion_forward = true;
+    s_motion_speed = 0;
+    mock_sound_scheme_enabled = 1;
+    mock_graph_function_used[3] = false;
+    web_apply_function(3, true);
+    TEST_ASSERT_EQUAL_UINT32(1, s_evlog_seq);
+    TEST_ASSERT_NOT_NULL(strstr(s_evlog[0].text, "AUX: AUX1"));
+    TEST_ASSERT_NOT_NULL(strstr(s_evlog[0].text, "звук: —"));
+    TEST_ASSERT_NULL(strstr(s_evlog[0].text, "звук: схема"));
+
+    mock_graph_function_used[3] = true;
+    web_apply_function(3, false);
+    TEST_ASSERT_EQUAL_UINT32(2, s_evlog_seq);
+    TEST_ASSERT_NOT_NULL(strstr(s_evlog[1].text, "звук: схема"));
+}
+
 static void set_one_binding(uint8_t fn, uint8_t type, uint8_t id, uint8_t dir, uint8_t state)
 {
     memset(s_func_bind, 0, sizeof(s_func_bind));
@@ -3833,6 +3853,59 @@ static void test_web_func_init_seeds_empty_store(void)
     mock_bind_version_ret = ESP_OK;
 }
 
+
+static void test_legacy_reference_mapping_fallback(void)
+{
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s",
+             "{\"editor\":{\"project\":{\"editor\":{\"bindTuples\":[],\"auxCfg\":[]}}}}");
+    mock_graph_revision = 3;
+    memset(&mock_graph_status, 0, sizeof(mock_graph_status));
+    mock_graph_status.active = true;
+    snprintf(mock_graph_status.id, sizeof(mock_graph_status.id), "%s", SG_DEFAULT_PROJECT_ID);
+    mock_graph_status.revision = 3;
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind_count = 0;
+    s_func_bind_present = false;
+    memset(s_aux_cfg, 0, sizeof(s_aux_cfg));
+    s_func_mutex = (SemaphoreHandle_t)1;
+    mock_bind_save_ret = 0;
+    mock_aux_save_ret = 0;
+
+    size_t len = 0;
+    const char *builtin = default_scheme_blob(&len);
+    TEST_ASSERT_TRUE(len > 0U);
+    TEST_ASSERT_TRUE(web_func_restore_default_outputs(builtin, len, false));
+    TEST_ASSERT_EQUAL_UINT32(2, s_func_bind_count);
+    TEST_ASSERT_EQUAL_UINT8(3, s_func_bind[1].fn);
+    TEST_ASSERT_EQUAL_UINT8(FUNC_TARGET_OUTPUT, s_func_bind[1].target_type);
+    TEST_ASSERT_EQUAL_UINT8(2, s_func_bind[1].target_id);
+    TEST_ASSERT_EQUAL_UINT8(80, s_aux_cfg[0].level);
+    TEST_ASSERT_EQUAL_UINT8(100, s_aux_cfg[2].level);
+
+    /* A non-empty store is never replaced by the built-in mapping. */
+    TEST_ASSERT_FALSE(web_func_restore_default_outputs(builtin, len, false));
+    /* ... unless it is only the factory F0 seed written in this boot. */
+    TEST_ASSERT_TRUE(web_func_restore_default_outputs(builtin, len, true));
+    TEST_ASSERT_EQUAL_UINT32(2, s_func_bind_count);
+    mock_binds_count = 0;
+    s_func_bind_count = 0;
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+
+    /* A schema-marked reference with an intentionally empty list stays empty. */
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind_count = 0;
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s",
+             "{\"editor\":{\"project\":{\"editor\":{\"outputMapVersion\":1,"
+             "\"bindTuples\":[],\"auxCfg\":[]}}}}");
+    TEST_ASSERT_FALSE(web_func_restore_default_outputs(builtin, len, false));
+    TEST_ASSERT_EQUAL_UINT32(0, s_func_bind_count);
+
+    /* Another active project (not the built-in reference) stays untouched. */
+    snprintf(mock_graph_json, sizeof(mock_graph_json), "%s", "{}");
+    snprintf(mock_graph_status.id, sizeof(mock_graph_status.id), "my_clone");
+    TEST_ASSERT_FALSE(web_func_restore_default_outputs(builtin, len, true));
+    TEST_ASSERT_EQUAL_UINT32(0, s_func_bind_count);
+}
 
 static void test_project_output_mapping_applies(void)
 {
@@ -7724,6 +7797,7 @@ int main(void)
     RUN_TEST(test_web_apply_function_secondary_above_10);
     RUN_TEST(test_web_apply_function_out_of_audio_range);
     RUN_TEST(test_web_apply_function_scheme_routes_to_sound);
+    RUN_TEST(test_journal_sound_label_tracks_scheme_usage);
     RUN_TEST(test_web_motion_changed);
     RUN_TEST(test_web_func_map_get_set);
     RUN_TEST(test_parse_ip4);
@@ -7850,6 +7924,7 @@ int main(void)
     RUN_TEST(test_func_bind_load_error_clears);
     RUN_TEST(test_func_bind_seed_factory_save_failure);
     RUN_TEST(test_web_func_init_seeds_empty_store);
+    RUN_TEST(test_legacy_reference_mapping_fallback);
     RUN_TEST(test_project_output_mapping_applies);
     RUN_TEST(test_project_output_mapping_requires_schema_marker);
     RUN_TEST(test_project_output_mapping_empty_and_invalid);

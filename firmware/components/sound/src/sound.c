@@ -272,6 +272,25 @@ bool sound_graph_active(void)
 {
     sound_lock(); bool active = s_graph != NULL || s_graph_fault; sound_unlock(); return active;
 }
+bool sound_graph_function_used(uint8_t fn)
+{
+    if (fn > 28U) { return false; }
+    bool used = false;
+    sound_lock();
+    if (s_graph != NULL) {
+        if (s_graph->engine_fn == fn) { used = true; }
+        for (unsigned i = 0; !used && i < s_graph->transition_count; ++i) {
+            const sg_condition_t *c = &s_graph->transitions[i].condition;
+            if (c->has_fn && c->fn == fn &&
+                (c->type == SG_FN_PRESS || c->type == SG_FN_RELEASE ||
+                 c->type == SG_FN_ON || c->type == SG_FN_OFF)) {
+                used = true;
+            }
+        }
+    }
+    sound_unlock();
+    return used;
+}
 void sound_graph_fail_closed(void)
 {
     sound_lock(); runtime_reset_locked();

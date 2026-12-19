@@ -1645,9 +1645,9 @@ test('29b. Default locomotive bundle contains the scheme and all compiled sounds
 test('29c. Built-in default scheme blob matches the compiled default project', t => {
   const { api } = createEditorFixture(t);
   const wire = api.wirePayload(api.compile().payload);
-  const blobPath = path.join(__dirname, '..', 'main', 'data', 'default_scheme.json');
+  const blobPath = path.join(__dirname, '..', 'components', 'sound', 'data', 'default_scheme.json');
   const blob = fs.readFileSync(blobPath, 'utf8');
-  assert.equal(blob, JSON.stringify(wire), 'regenerate firmware/main/data/default_scheme.json');
+  assert.equal(blob, JSON.stringify(wire), 'regenerate firmware/components/sound/data/default_scheme.json');
   assert.ok(blob.includes('"assets":[]'), 'seed blob keeps an empty asset manifest');
   assert.equal(JSON.parse(blob).id, 'locomotive_default');
   const embedded = JSON.parse(blob).editor.project.editor;

@@ -568,6 +568,20 @@ static void test_all_function_keys_drive_effect_channels(void)
         TEST_ASSERT_EQUAL_UINT8(off_state[fn],r->channels[fn + 1].state);
     }
 }
+static void test_graph_function_used_checks_engine_and_conditions(void)
+{
+    state("play","play.wav",false);
+    edge("off","play",1,SG_FN_PRESS,5,SG_IMMEDIATE);
+    sound_graph_prepared_t *prepared = NULL;
+    TEST_ASSERT_EQUAL(ESP_OK,sound_graph_prepare(g,"test",1,&prepared));
+    sound_graph_commit(prepared);
+    TEST_ASSERT_TRUE(sound_graph_function_used(1));   /* engine_fn from minimal */
+    TEST_ASSERT_TRUE(sound_graph_function_used(5));   /* fn_press transition */
+    TEST_ASSERT_FALSE(sound_graph_function_used(3));  /* AUX-only function */
+    TEST_ASSERT_FALSE(sound_graph_function_used(29)); /* out of range */
+    sound_graph_deactivate();
+    TEST_ASSERT_FALSE(sound_graph_function_used(1));
+}
 static void test_state_enter_fires_once_after_entry(void)
 {
     state("wait","",false); state("run","run.wav",false);
@@ -1058,6 +1072,7 @@ int main(void)
     RUN_TEST(test_sound_graph_prime_after_commit_starts_engine); RUN_TEST(test_status_masks_handle_channel_32);
     RUN_TEST(test_audio_idle_retries_without_permanent_failure); RUN_TEST(test_graph_audio_poll_maps_stopped_to_idle);
     RUN_TEST(test_all_function_keys_drive_effect_channels);
+    RUN_TEST(test_graph_function_used_checks_engine_and_conditions);
     RUN_TEST(test_state_enter_fires_once_after_entry); RUN_TEST(test_observers_arm_from_boot);
     RUN_TEST(test_short_edges_priority_and_one_transition);
     RUN_TEST(test_engine_endless_loop_changes_band_immediately); RUN_TEST(test_pending_boundary_rechecks_condition_and_loop_replays); RUN_TEST(test_finite_loop_repeats_then_sample_done); RUN_TEST(test_loop_timeout_covers_whole_loop_not_one_sample); RUN_TEST(test_no_free_voice_is_retried_not_failed); RUN_TEST(test_parse_state_loops_field); RUN_TEST(test_sample_done_silent_next_tick_and_audible_once);

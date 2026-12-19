@@ -12,6 +12,7 @@
 
 #include "audio.h"
 #include "auxio.h"
+#include "default_scheme_data.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -621,9 +622,14 @@ void web_apply_function(uint8_t fn, bool state)
         const char *spd_text = canonical
             ? (s_motion_speed != 0U ? "движ." : "стоп")
             : web_spd_name(m->speed);
+        /* "схема" means the active scheme really reacts to this F key; an
+         * AUX-only function (or F0 lights) must not look as if it plays a
+         * sound just because a graph owns sound routing. */
+        const char *sound_text = scheme_on
+            ? (sound_graph_function_used(fn) ? "схема" : "—")
+            : (sounds_used ? sounds : "—");
         web_log_event(tag, "%s | AUX: %s | звук: %s | напр: %s | скор: %s",
-                      state ? "ВКЛ" : "ВЫКЛ", aux,
-                      scheme_on ? "схема" : (sounds_used ? sounds : "—"),
+                      state ? "ВКЛ" : "ВЫКЛ", aux, sound_text,
                       dir_text, spd_text);
     }
 
@@ -952,29 +958,45 @@ static bool web_aux_tuple_parse(const char *text, uint8_t *ch, uint8_t *level, u
     return true;
 }
 
+/* Bounded literal search: the embedded built-in scheme blob has no NUL
+ * terminator, so every scan is limited by the caller-provided length. */
+static const char *web_json_find(const char *json, size_t len, const char *needle)
+{
+    if (json == NULL || needle == NULL) return NULL;
+    size_t n = strlen(needle);
+    if (n == 0U || n > len) return NULL;
+    for (size_t i = 0; i + n <= len; ++i) {
+        if (json[i] == needle[0] && memcmp(json + i, needle, n) == 0) return json + i;
+    }
+    return NULL;
+}
+
 /* Position of the opening '[' of a JSON array value for a top-level-looking
  * quoted key. Keys are unique in the editor metadata, and the tuple values
  * contain only digits and colons, so no full JSON parser is needed here. */
-static const char *web_json_array_start(const char *json, const char *key)
+static const char *web_json_array_start(const char *json, size_t len, const char *key)
 {
     if (json == NULL || key == NULL) return NULL;
     char needle[40];
     int n = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (n < 0 || (size_t)n >= sizeof(needle)) return NULL;
-    const char *p = strstr(json, needle);
+    const char *p = web_json_find(json, len, needle);
     if (p == NULL) return NULL;
+    const char *end = json + len;
     p += (size_t)n;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-    if (*p != ':') return NULL;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    if (p >= end || *p != ':') return NULL;
     ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-    return *p == '[' ? p : NULL;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    return p < end && *p == '[' ? p : NULL;
 }
 
-static bool web_json_next_string(const char **cursor, char *out, size_t capacity, bool *done)
+static bool web_json_next_string(const char **cursor, const char *end, char *out,
+                                 size_t capacity, bool *done)
 {
     const char *p = *cursor;
     for (;;) {
+        if (p >= end) return false;
         if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') { ++p; continue; }
         break;
     }
@@ -986,11 +1008,11 @@ static bool web_json_next_string(const char **cursor, char *out, size_t capacity
     if (*p != '"') return false;
     ++p;
     size_t n = 0;
-    while (*p != '\0' && *p != '"') {
+    while (p < end && *p != '"') {
         if (*p == '\\' || n + 1U >= capacity) return false;
         out[n++] = *p++;
     }
-    if (*p != '"') return false;
+    if (p >= end || *p != '"') return false;
     out[n] = '\0';
     *cursor = p + 1;
     *done = false;
@@ -1015,19 +1037,20 @@ static bool web_bindings_equal(const func_binding_t *a, const func_binding_t *b,
 /* Only projects written by an editor that stamps the mapping schema carry
  * trustworthy bindTuples/auxCfg. Older editor copies normalize those keys to
  * empty arrays; treating them as authoritative would clear F0 and all AUX. */
-static bool web_json_output_map_version(const char *json)
+static bool web_json_output_map_version(const char *json, size_t len)
 {
-    const char *p = strstr(json, "\"outputMapVersion\"");
+    const char *p = web_json_find(json, len, "\"outputMapVersion\"");
     if (p == NULL) return false;
+    const char *end = json + len;
     p += strlen("\"outputMapVersion\"");
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-    if (*p != ':') return false;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    if (p >= end || *p != ':') return false;
     ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-    if (*p != '1') return false;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    if (p >= end || *p != '1') return false;
     ++p;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-    return *p == ',' || *p == '}';
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+    return p < end && (*p == ',' || *p == '}');
 }
 
 /* Parse the output mapping carried by an editor-stamped project. Returns
@@ -1043,15 +1066,16 @@ static bool web_parse_project_outputs(const char *json, size_t len,
     *have_aux = false;
     memset(aux, 0, sizeof(*aux) * SETTINGS_AUX_COUNT);
     if (json == NULL || len == 0U) return false;
-    if (!web_json_output_map_version(json)) return true;
+    if (!web_json_output_map_version(json, len)) return true;
+    const char *end = json + len;
 
-    const char *array = web_json_array_start(json, "bindTuples");
+    const char *array = web_json_array_start(json, len, "bindTuples");
     if (array != NULL) {
         bool ok = true, done = false;
         const char *p = array + 1;
         while (!done) {
             char item[96];
-            if (!web_json_next_string(&p, item, sizeof(item), &done)) { ok = false; break; }
+            if (!web_json_next_string(&p, end, item, sizeof(item), &done)) { ok = false; break; }
             if (done) break;
             if (*bind_count >= FUNC_BIND_MAX ||
                 !web_bind_tuple_parse(item, &binds[*bind_count])) {
@@ -1064,13 +1088,13 @@ static bool web_parse_project_outputs(const char *json, size_t len,
         *have_binds = true;
     }
 
-    array = web_json_array_start(json, "auxCfg");
+    array = web_json_array_start(json, len, "auxCfg");
     if (array != NULL) {
         bool ok = true, done = false;
         const char *p = array + 1;
         while (!done) {
             char item[32];
-            if (!web_json_next_string(&p, item, sizeof(item), &done)) { ok = false; break; }
+            if (!web_json_next_string(&p, end, item, sizeof(item), &done)) { ok = false; break; }
             if (done) break;
             uint8_t ch = 0, level = 0, effect = 0;
             if (!web_aux_tuple_parse(item, &ch, &level, &effect)) { ok = false; break; }
@@ -1196,6 +1220,52 @@ bool web_func_sync_outputs_from_active_project(void)
     return handled;
 }
 
+/* A reference project written by an older firmware/editor has no output
+ * mapping metadata. It can also arrive with an empty legacy binding store,
+ * because the old Sound Schemes view cleared the bindings on save/activate.
+ * In that exact combination boot would leave F/AUX outputs silent until the
+ * editor is opened. Adopt the current built-in reference mapping instead.
+ * The check is deliberately narrow: built-in project, empty store, and a
+ * stored project WITHOUT the mapping schema marker. */
+static bool web_func_restore_default_outputs(const char *builtin_json, size_t builtin_len,
+                                              bool allow_seeded)
+{
+    if (builtin_json == NULL || builtin_len == 0U) return false;
+    sound_graph_status_t st;
+    memset(&st, 0, sizeof(st));
+    sound_graph_status_get(&st);
+    if (!st.active || st.revision == 0U || strcmp(st.id, SG_DEFAULT_PROJECT_ID) != 0) {
+        return false;
+    }
+    if (s_func_mutex == NULL ||
+        xSemaphoreTake(s_func_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
+        return false;
+    }
+    bool empty = s_func_bind_count == 0U;
+    xSemaphoreGive(s_func_mutex);
+    /* A store filled with the factory F0 seed in this boot is still a lost
+     * mapping, not a user choice: the full reference mapping may replace it. */
+    if (!empty && !allow_seeded) return false;
+
+    char *active = NULL;
+    size_t active_len = 0;
+    uint32_t actual = 0;
+    esp_err_t err = sg_store_read(st.id, st.revision, &active, &active_len, &actual);
+    if (err != ESP_OK || active == NULL) {
+        free(active);
+        return false;
+    }
+    bool mapped = web_json_output_map_version(active, active_len);
+    free(active);
+    if (mapped) return false; /* a marked project with an empty list is intentional */
+
+    bool has_mapping = false;
+    if (!web_func_project_outputs_valid(builtin_json, builtin_len, &has_mapping) || !has_mapping) {
+        return false;
+    }
+    return web_func_apply_project_outputs(builtin_json, builtin_len);
+}
+
 
 esp_err_t web_func_init(void)
 {
@@ -1233,8 +1303,10 @@ esp_err_t web_func_init(void)
     bool bind_versioned =
         settings_func_bind_version_load(&bind_version) == ESP_OK &&
         bind_version >= SETTINGS_FUNC_BIND_VERSION;
+    bool bindings_seeded = false;
     if (s_func_bind_count == 0U && !bind_versioned) {
         if (func_bind_seed_factory()) {
+            bindings_seeded = true;
             ESP_LOGW(TAG_FUNC, "empty bindings after update: restored factory F0/AUX outputs");
         }
     }
@@ -1276,6 +1348,13 @@ esp_err_t web_func_init(void)
      * without that metadata keep the legacy binding store loaded above. */
     if (web_func_sync_outputs_from_active_project()) {
         ESP_LOGI(TAG_FUNC, "output mapping restored from the active sound project");
+    } else {
+        size_t builtin_len = 0;
+        const char *builtin = default_scheme_blob(&builtin_len);
+        if (web_func_restore_default_outputs(builtin, builtin_len, bindings_seeded)) {
+            ESP_LOGW(TAG_FUNC, "legacy reference: restored built-in output mapping");
+            web_log_event("AUX", "восстановлен маппинг выходов встроенной схемы");
+        }
     }
     return ESP_OK;
 }

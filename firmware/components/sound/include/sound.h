@@ -39,6 +39,10 @@ static inline uint8_t sound_speed_from_dcc128(uint8_t speed128)
 }
 
 bool sound_graph_active(void);
+/* True when the active scheme reacts to this function key: it either starts
+ * the prime mover or gates a transition (fn_press/release/on/off). Used by the
+ * journal so an AUX-only F is not reported as using the sound scheme. */
+bool sound_graph_function_used(uint8_t fn);
 /* Invalid persisted graph retains routing ownership without playing anything. */
 void sound_graph_fail_closed(void);
 typedef struct sound_graph_prepared sound_graph_prepared_t;

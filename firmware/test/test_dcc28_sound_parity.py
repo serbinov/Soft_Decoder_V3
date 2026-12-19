@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEME = ROOT / "main" / "data" / "default_scheme.json"
+SCHEME = ROOT / "components" / "sound" / "data" / "default_scheme.json"
 
 
 def dcc28_to_motor_speed(step: int) -> int:

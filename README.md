@@ -4,6 +4,7 @@
 Версия: **0.38** (`firmware/version.txt`).
 
 Полное техническое описание — [`firmware/ARCHITECTURE.md`](firmware/ARCHITECTURE.md).
+Справочник конфигурационных переменных (CV) — [firmware/docs/cv_list.md](firmware/docs/cv_list.md).
 История изменений — [`CHANGELOG.md`](CHANGELOG.md).
 Диагностика и калибровка BEMF — [`firmware/BEMF_DIAGNOSTICS.md`](firmware/BEMF_DIAGNOSTICS.md).
 Актуальные ограничения и открытые вопросы — [`firmware/docs/known_issues.md`](firmware/docs/known_issues.md).

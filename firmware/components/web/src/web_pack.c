@@ -26,17 +26,6 @@
 static const char *TAG_PACK = "web";
 
 
-static bool pack_name_in_index(const audio_pack_entry_t *idx, size_t count,
-                               const char *name)
-{
-    char base[WEB_LIB_NAME_MAX];
-    if (!web_lib_base_name(name, base, sizeof(base))) return false;
-    for (size_t i = 0; i < count; ++i) {
-        if (strcmp(idx[i].name, base) == 0) return true;
-    }
-    return false;
-}
-
 static int pack_index_for_name(const audio_pack_entry_t *idx, size_t count,
                                const char *name)
 {

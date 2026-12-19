@@ -223,7 +223,6 @@ bool web_wav_probe(FILE *f, uint16_t *format, uint16_t *channels,
 
 /* Audio preview and library endpoints (web_audio_api.c). */
 void web_audio_preview_stop(void);
-void web_audio_preview_clear_if(const char *base);
 esp_err_t sound_files_list_get(httpd_req_t *req);
 esp_err_t sound_file_get(httpd_req_t *req);
 esp_err_t audio_status_get(httpd_req_t *req);

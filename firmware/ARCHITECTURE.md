@@ -116,7 +116,7 @@ DCC-декодер для модели железной дороги с:
 | I2S0 (TX, master) | Аудио → MAX98357A | 16 бит, моно, 22050 Гц |
 | ADC1 | BEMF1/BEMF2/RAIL_SENSE | 12 бит, atten 12 дБ (0…~3.1 В) |
 | SPI2_HOST | Внешняя NOR (W25Q128, ZD25Q128C и др.) | 40 МГц Fast Read, авто-fallback |
-| Wi-Fi radio | SoftAP | канал 1/6/11, WPA2/Open |
+| Wi-Fi radio | SoftAP / STA | канал 1/6/11, WPA2/Open, TX power 5..20 dBm |
 | GPIO ISR (level 3) | DCC-вход (GPIO9) | ANYEDGE, сервис ставится на CPU1 |
 
 Почему AUX5..AUX7 на MCPWM: у ESP32-S3 всего 8 каналов LEDC, из них 0–1 заняты
@@ -196,7 +196,7 @@ DCC-декодер для модели железной дороги с:
 | Оптимизация | `-Os` (`CONFIG_COMPILER_OPTIMIZATION_SIZE`), Picolibc |
 | Хранилище | esp_littlefs (вкомпилированный компонент) |
 | Веб-сервер | esp_http_server |
-| Сеть | esp_wifi (SoftAP-only), lwIP, esp_netif |
+| Сеть | esp_wifi (точка доступа или клиент), lwIP, esp_netif |
 | Core dump | espcoredump → flash |
 
 Зависимости компонентов заданы в `components/*/CMakeLists.txt` (см. раздел 6).
@@ -279,20 +279,29 @@ powershell -ExecutionPolicy Bypass -File test\coverage.ps1            # gcov, un
 powershell -ExecutionPolicy Bypass -File test\coverage.ps1 -Only test_web
 ```
 
-Наборы: 18 C-наборов (`test_dcc`, `test_settings`, `test_motor`, `test_auxio`,
+Наборы: 20 C-наборов (`test_dcc`, `test_settings`, `test_motor`, `test_auxio`,
 `test_web_util`, `test_track`, `test_audio`, `test_pinmap`,
 `test_track_manifest`, `test_storage`, `test_track_recover`, `test_provision`,
 `test_selftest`, `test_web`, `test_sound_graph`, `test_sound_graph_store`,
-`test_audio_pack`, `test_main`) и пять Node/Python-наборов
-(`test_web_ui`, `test_blocks_editor`, `test_pack_integration`,
-`test_sound_editor_assets`, `test_release_artifacts`).
-Итог 2026-10-20: **800 C-тестов, 18 наборов PASSED**, плюс **75 JS/Python-тестов
-PASS** (37 web UI, 13 block editor, 8 pack integration, 17 Python asset/release/crypto).
+`test_audio_pack`, `test_main`, `test_concurrency`, `test_motor_concurrency`)
+и 10 Node/Python-скриптов (`test_web_ui`, `test_blocks_editor`,
+`test_pack_integration`; `test_no_sync_conflicts`, `test_sound_editor_assets`,
+`test_release_artifacts`, `test_pack_crypto`, `test_dcc28_sound_parity`,
+`test_boot_safe_pins`, `test_ota_compat`), а также
+`web_preview/test_mock_pack.py`.
+Итог 2026-12-19 (после аудита): **1096 C-тестов (20 наборов) PASSED**;
+Node — **141 тест** (47 web UI, 85 block editor, 9 pack integration), Python —
+**33 теста** в семи наборах, preview-mock self-check — PASS. Всего 1270
+автотестов, плюс preview self-check.
 
-Покрытие (`test\coverage.ps1`, gcov, union по строкам): **88,7 % — 10744 из
-12110 исполняемых строк** first-party исходников, попавших в host-сборки.
-Runtime `sound.c` покрыт только примерно на 28,6 %; следующими целями являются
-`provision.c` и `web.c`. Исходники, не включённые в эти сборки
+Покрытие (`test\coverage.ps1`, gcov, union по строкам, 2026-12-19): **94,9 % —
+13390 из 14108 исполняемых строк** first-party исходников, попавших в host-сборки.
+Скрипт обходит все 20 C-наборов, включая `test_concurrency` и
+`test_motor_concurrency` (они собираются с `-DMOCK_FREERTOS_REAL_SYNC`).
+Слабее всего покрыты `web_pack.c` (81,9 %), `web_wifi.c` (82,7 %),
+`provision.c` (84,4 %), `track_recover.c` (87,7 %), `web_http.c` (88,2 %);
+после добавления тестов `sound.c` — 98,5 %, `web_audio_lib.c` — 96,4 %,
+`web_audio_api.c` — 95,4 %. Исходники, не включённые в эти сборки
 (RTOS/аппаратная обвязка), в отчёт не входят; показатель не означает покрытие
 всех ветвей или аппаратного поведения.
 
@@ -517,19 +526,29 @@ firmware/
 - Задачи: **`aux_fx`**, стек 3072, prio 6, период 20 мс.
 
 ### web (`components/web`)
-- Файлы: `src/web.c`, `src/web_wifi.c`, `src/web_util.c`, `include/web.h`,
-  `include/web_util.h`, `include/web_html.h` (генерируется),
-  `src/web_internal.h` (Wi-Fi/DNS-интерфейс между модулями).
-- Роль: Wi-Fi SoftAP (скан канала 1/6/11, авто-выключение), два HTTP-сервера
-  (80 — страница+API, 81 — прогресс загрузки), DNS-хайджек для captive portal,
-  REST API, журнал событий (`/api/log`), OTA, аплоад/удаление звуков,
-  применение функций/AUX/звуков, громкости.
+- Файлы: `src/web.c` (HTTP-сервер, таблица маршрутов, admission),
+  `src/web_wifi.c` (Wi-Fi/DNS/captive portal), `src/web_control.c` (источник
+  управления, dead-man, maintenance), `src/web_func.c` + `web_func_api.c`
+  (F→AUX/логика/привязки), `web_motor_api.c`, `web_bemf_api.c`,
+  `web_settings_api.c`, `web_graph_api.c`, `web_audio_api.c`,
+  `web_audio_lib.c`, `web_pack.c` + `web_pack_recovery.c`, `web_ota.c`,
+  `web_upload.c`, `web_transfer.c`, `web_log.c`, `web_util.c`,
+  `web_config.c`, `web_http.c`, `web_stream.c`, `audio_pack.c`;
+  заголовки `include/web.h`, `web_util.h`, `audio_pack.h`, `web_internal.h`,
+  `include/web_html.h` (генерируется).
+- Роль: Wi-Fi в режиме точки доступа или клиента (скан сетей, TX power
+  5..20 dBm, авто-выключение, резервная AP), два HTTP-сервера (80 —
+  страница+API, 81 — прогресс загрузки), DNS-хайджек captive portal, 68 записей
+  маршрутов REST API, журнал событий (`/api/log`), OTA, аплоад/удаление звуков
+  и пакеты `.asp`, применение функций/AUX/звуков, громкости. Лимит
+  `WEB_MAX_URI_HANDLERS = 96`.
 - Зависимости: `esp_http_server esp_wifi esp_netif esp_event esp_timer app_update
   nvs_flash audio auxio motor settings storage dcc sound`.
-- Задачи (создаются в `web_wifi.c`/`web.c`/`httpd`):
+- Задачи (создаются в `web_wifi.c`/`web_transfer.c`/`httpd`):
   - **`dns_hijack`** (стек 4096, prio 9) — `web_wifi.c`,
   - **`wifi_off`** (стек 3072, prio 4) — `web_wifi.c`, при `auto_off_min ≠ 0`,
-  - **`web_transfer`** (стек 16384, prio 6) — async upload/OTA,
+  - **`web_tx_sup`** (стек 3072, prio 4) — `web_transfer.c`, супервизор transfer,
+  - **`web_transfer`** (стек 16384, prio 6) — `web_transfer.c`, async upload/OTA,
   - HTTP-задачи создаёт `esp_http_server`: основной сервер (стек 16384) и
     progress-сервер (стек 4096).
 
@@ -565,7 +584,7 @@ firmware/
    `BEMF-COAST`, `BEMF-TEST`, `BEMF-CAL`, `BEMF-CLR`, `BEMF-CVSET`.
 - Роль (3): HIL-консоль `HIL-*` (в т.ч. `HIL-ENGINE`, `HIL-SCHEME-SPEED`).
 - Зависимости: `esp_driver_uart esp_driver_usb_serial_jtag esp_timer esp_system app_update nvs_flash settings storage motor selftest sound web`.
-- Задачи: **`prov_listen`**, стек 8192, prio 4.
+- Задачи: **`prov_listen`**, стек 24576, prio 4.
 
 ### app_main (`main/app_main.c`)
 - Порядок старта: `board_boot_safe` (motor coast + AUX/AMP/ACK low) →
@@ -596,7 +615,7 @@ firmware/
 |---|---|---|---|---|---|
 | `dcc` | 8192 | 10 | 1 | очередь полупериодов | dcc.c |
 | `dcc_ack` | 2048 | 5 | — | запрос на ACK (service mode) | dcc.c |
-| `web_transfer` | 16384 | 6 | — | async upload/OTA (по запросу) | web.c |
+| `web_transfer` | 16384 | 6 | — | async upload/OTA (по запросу) | web_transfer.c |
 | `dns_hijack` | 4096 | 9 | — | UDP :53 | web_wifi.c |
 | `motor` | 3072 | 7 | — | 10 мс | motor.c |
 | `track_adc` | 3072 | 7 | — | 50 мс | track.c |
@@ -606,7 +625,8 @@ firmware/
 | `settings` | 4096 | 3 | — | 100 мс | app_main.c |
 | `aux_fx` | 3072 | 6 | — | 20 мс | auxio.c |
 | `bemf_cal` | 4096 | 6 | — | по запросу | motor.c |
-| `prov_listen` | 8192 | 4 | — | UART | provision.c |
+| `prov_listen` | 24576 | 4 | — | UART | provision.c |
+| `web_tx_sup` | 3072 | 4 | — | события | web_transfer.c |
 | `wifi_off` | 3072 | 4 | — | 10 с (опц.) | web_wifi.c |
 | httpd (80) | 16384 | IDF | — | запросы | esp_http_server |
 | httpd (81) | 4096 | IDF | — | запросы | esp_http_server |
@@ -649,10 +669,11 @@ flowchart TD
 
 - **Кто управляет мотором.** В режиме «Рельсы» — колбэк DCC (`on_dcc_speed` в
   `app_main.c`) или DC-логика `track`. В режиме «Веб» — `POST /api/motor`
-  (`web.c` → `motor_set_speed`). Развязка — `web_control_is_rails()`.
-- **Функции/AUX/звук.** Единая точка `web_apply_function()` (`web.c`), её зовут
-  и DCC-колбэк, и веб. Она выставляет AUX по карте (`web_func_map_t`) и
-  запускает/останавливает звуковые слоты.
+  (`web_motor_api.c` → `motor_set_speed`). Развязка — `web_control_is_rails()`.
+- **Функции/AUX/звук.** Единая точка `web_apply_function()` (`web_func.c`), её
+  зовут и DCC-колбэк, и веб. Она выставляет AUX по карте/привязкам, исполняет
+  логику, а при активном графе передаёт звук в `sound_function()` (иначе — в
+  legacy-слоты).
 - **Rail mV** пишется задачей `track` и читается мотором как база для целевой
   ЭДС PID.
 - **ADC1** общий: доступ сериализуется мьютексом `motor_bemf_lock/unlock`.
@@ -666,23 +687,33 @@ flowchart TD
 
 | Ключ | Тип | Смысл |
 |---|---|---|
-| `wifi_mode` | u8 | 0=off, 1=AP (используется только AP) |
+| `wifi_mode` | u8 | 0=выкл, ≠0=Wi-Fi включён; роль задаёт `w_role` |
+| `w_role` | u8 | 0=точка доступа, 1=клиент (STA + резервная AP) |
 | `ap_ssid` / `ap_pass` / `ap_ip` | str | Точка доступа (по умолчанию `ADDITIPUS AURA-X`, `192.168.100.1`) |
 | `auto_off` | u8 | автовыключение AP, мин (0=выкл) |
-| `mvol` / `evol` / `fvol` | u8 | громкости: общая/двигатель/эффекты |
+| `txp` | u8 | мощность передатчика Wi-Fi, 5..20 dBm (по умолчанию 10) |
+| `sta_on` / `sta_fb` | u8 | STA включён / резервная AP после неудачного подключения |
+| `sta_ssid` / `sta_pass` | str | параметры внешней сети |
+| `mvol` / `evol` / `fvol` | u8 | громкости: общая/двигатель/эффекты, 0..100 % |
+| `cv63x` | u8 | точное значение CV63 (0..255), синхронизируется с `mvol` |
 | `slot` | u8 | активный звуковой слот |
 | `csrc` | u8 | 0=рельсы, 1=веб |
+| `rail_off` | u16 | поправка показываемого напряжения рельсов, мВ (0..5000) |
 | `dev_name` | str | имя устройства |
-| `cv_record` | blob 523 Б | versioned header + CV 1..512 и CRC32, одна запись |
+| `cv_record` | blob 523 Б | versioned header + CV 1..512 + CRC32, одна запись |
 | `cv` | blob 513 Б | legacy CV, чтение при миграции |
 | `cv_crc` | u32 | legacy FNV-1a для `cv`, не CRC32 |
 | `tracks` | blob | до 20 треков (`settings_track_t`) |
 | `track_cat` | blob | категории слотов (двигатель/эффекты) |
-| `func_map` | blob | карта F0..F28 (`settings_func_map_t`) |
+| `func_map` | blob | карта F0..F28 (`settings_func_map_t`), legacy |
 | `func_bind` | blob | канонические привязки F→цель (`func_binding_t[64]`) |
+| `func_bind_ver` | u8 | маркер версии хранилища привязок (1) |
 | `aux_cfg` | blob | уровни/эффекты 9 AUX |
 | `bemf_cal` | blob | калибровочная кривая BEMF |
-| `bemf_use` | u8 | 1=замкнутый контур BEMF, 0=только ШИМ |
+| `bemf_duty` | blob | feed-forward таблица duty по ступеням |
+| `bemf_use` | u8 | 1=замкнутый контур BEMF (по умолчанию), 0=только ШИМ |
+| `bemf_win` | u16 | settle-окно BEMF, 100..20000 мкс (по умолчанию 1000) |
+| `recover` | u8 | незавершённое восстановление метаданных из манифеста |
 
 Полный factory reset — `settings_factory_reset()` (стирает namespace и пишет
 дефолты CV). Сброс только CV — запись 8 в CV8.
@@ -692,29 +723,30 @@ flowchart TD
 | CV | Значение | Смысл |
 |---|---|---|
 | 1 | 3 | короткий адрес |
-| 2 | 0 | Vstart (ШИМ на 1-й ступени) |
+| 2 | 23 | Vstart (измеренный порог страгивания, duty 92/1023 ≈ 9 %) |
 | 3 / 4 | 0 | разгон / торможение (0 = мгновенно) |
 | 5 | 255 | Vhigh (~100 % ШИМ на 126) |
 | 6 | 128 | Vmid (50 % на 63) |
-| 7 | 11 | версия декодера (совпадает с `version.txt`; при OTA мигрируется) |
+| 7 | 38 | версия декодера (минор из `version.txt`, при OTA мигрируется) |
 | 8 | 0 | производитель; запись 8 = CV factory reset |
-| 11 | 0 | таймаут DCC-пакетов (×20 мс, 0=выкл) |
+| 11 | 20 | таймаут DCC-пакетов (×0.5 с = 10 с, 0=выкл) |
 | 30 | 0 | резерв (legacy `Skip StoD1`/`Skip D1toS`; графовый движок не читает) |
-| 63 | 20 | алиас общей громкости (`mvol`), чтение/запись через CV |
+| 63 | 51 | алиас общей громкости (51/255 = 20 %), чтение/запись через CV |
+| 66 / 95 | 128 | trim ШИМ вперёд / назад (128 = 100 %) |
 | 17/18 | 0 | длинный адрес |
 | 19 | 0 | consist (бит 7 = реверс) |
 | 29 | 0x02 | bit0 direction invert; bit1 14/28; bit2 разрешает analog conversion, не принудительный DC; bit4 speed table |
 | 54/55/56 | 128/60/32 | BEMF PID Kp/Ki/Kd |
 | 65 | 0 | кикстарт при трогании (0=выкл) |
 | 67..94 | линейно 0..255 | 28-точечная таблица скорости |
-| 114 | 57 | резерв (legacy chuff/exhaust rate; не читается в 0.12) |
-| 115 | 5 | резерв (legacy bell rate; не читается в 0.12) |
-| 116 | 30 | резерв (legacy dynamic-brake rate; не читается в 0.12) |
+| 114 | 57 | резерв (legacy chuff/exhaust rate; графовый движок не читает) |
+| 115 | 5 | резерв (legacy bell rate; графовый движок не читает) |
+| 116 | 30 | резерв (legacy dynamic-brake rate; графовый движок не читает) |
 
 Пространство CV: `SETTINGS_CV_COUNT = 512`, то есть CV1..CV512. Все они
 читаются/пишутся как байты, но поведение реализовано только для перечисленных
-выше (плюс CV17/18, CV19, CV29, CV54..56, CV65 и CV67..94). Веб-поле номера CV
-ограничено 512.
+выше (плюс CV15/16, CV17/18, CV19, CV21..24, CV29, CV54..56, CV63, CV65, CV66/95
+и CV67..94). Веб-поле номера CV ограничено 512.
 
 Реализованные стандартные CV вне основной таблицы:
 
@@ -738,8 +770,10 @@ flowchart TD
 
 - Страница — единый `web_ui.html`, отдаётся на `GET /` (сгенерирована в
   `web_html.h`).
-- SoftAP: SSID/пароль/адрес настраиваются, канал выбирается сканом, captive
-  portal через DNS-хайджек (все имена → адрес AP) и 404→302.
+- Wi-Fi: SSID/пароль/адрес точки доступа настраиваются, канал выбирается сканом;
+  режим клиента (STA) подключается к внешней сети, опционально с резервной AP
+  после неудачной попытки; captive portal — DNS-хайджек (все имена → адрес AP)
+  и 404→302.
 - Опрос статуса страницей — раз в 3 с; журнал событий — `GET /api/log`.
 - Звук: два пункта меню (`Миксы`, `Звуковые схемы`) открывают один редактор
   `sound-editor/blocks.html?mode=mix|scheme`; в каждом режиме видны только блоки
@@ -758,18 +792,22 @@ flowchart TD
   она читается и редактируется, но не выбирается и не применяется — boot и
   `apply` всегда перепроверяют `sg_validate`.
 
-Маршруты (`start_http_server`, `web.c`):
+Маршруты (`start_http_server`, `web.c`; всего 68 записей, лимит `WEB_MAX_URI_HANDLERS = 96`):
 
 | Метод | URI | Назначение |
 |---|---|---|
 | GET | `/` | веб-страница |
+| GET | `/sound-editor`, `/sound-editor/*` | офлайн-конструктор блоков (gzip-ассеты) |
 | GET/POST | `/api/control/source` | источник управления (рельсы/веб) |
 | GET/POST | `/api/mode` | состояние DCC/DC и analog permission (CV29.bit2), не принудительный DC |
 | GET | `/api/bemf/cal` | прогресс/параметры калибровки BEMF (+ `use`) |
 | GET | `/api/bemf/base` | базовая кривая BEMF |
-| POST | `/api/bemf/calibrate` | старт калибровки / `reset=1` — сброс |
+| GET | `/api/bemf/window` | захват сигнала BEMF после принудительного coast (стоящий мотор) |
+| POST | `/api/bemf/calibrate` | старт калибровки (`start=1`, `apply_pid=1`) / `reset=1` — сброс кривой / `cancel=1` — отмена |
 | GET/POST | `/api/bemf/use` | включение замкнутого контура BEMF |
 | GET/POST | `/api/motor` | скорость/направление мотора |
+| POST | `/api/motor/duty` | bench-тест сырого ШИМ на ограниченное время |
+| POST | `/api/emergency` | аварийный останов |
 | GET | `/api/functions` | состояния F0..F28 |
 | POST | `/api/function` | включить/выключить функцию |
 | POST | `/api/aux/effect` | эффект/PWM AUX-выхода |
@@ -781,7 +819,9 @@ flowchart TD
 | POST | `/api/audio/delete` | удалить слот |
 | GET | `/api/audio/library` | список установленных звуков + пофайловая громкость |
 | POST | `/api/audio/library/volume` | пофайловая громкость (`name`,`vol`) |
+| POST | `/api/audio/library/delete` | удалить неиспользуемый файл библиотеки |
 | POST | `/api/audio/pack` | распаковка `.asp`-пакета (до 560 звуков), заменяет всю библиотеку |
+| GET | `/api/audio/raw/<name>` | сырой WAV-payload (без RIFF-заголовка) |
 | GET | `/api/sound-files` | список `*.wav` для конструктора блоков |
 | GET | `/sound-files/<name>` | отдать звук браузеру (ADPCM→PCM16) |
 | POST | `/api/track/category` | категория слота (двигатель/эффект) |
@@ -793,12 +833,18 @@ flowchart TD
 | POST | `/api/sound/graph/save` | сохранить ревизию (`id`, `expectedRevision`; `draft=1` — сохранить с ошибками без применения) |
 | POST | `/api/sound/graph/apply` | применить ревизию (`id`, `revision`; мотор должен стоять) |
 | POST | `/api/sound/graph/delete` | удалить проект и все ревизии (`id`); выбор сбрасывается в legacy |
+| POST | `/api/sound/graph/reference` | активировать встроенный эталонный проект |
 | GET | `/api/sound/graph/asset` | метаданные WAV (`file`) для манифеста |
 | GET | `/api/sound/graph/capabilities` | лимиты/возможности графа |
 | GET/POST | `/api/aux/cfg` | уровни/эффекты AUX |
+| GET | `/api/aux/state` | фактическое состояние 9 выходов (readback) |
+| GET | `/api/dcc/status` | статус DCC: режим, нота, скорость, возраст пакета, overruns |
 | GET | `/api/cv/read` / `/api/cv/all` | чтение CV |
 | POST | `/api/cv/write` | запись CV (commit) |
-| GET/POST | `/api/wifi` | параметры AP |
+| GET/POST | `/api/wifi` | параметры AP/клиента, TX power |
+| GET | `/api/wifi/scan` | сканирование сетей |
+| POST | `/api/wifi/tx` | мощность передатчика 5..20 dBm |
+| POST | `/api/wifi/sta` | подключение/отключение внешней сети |
 | POST | `/api/wifi/reset` | сброс Wi-Fi |
 | POST | `/api/reset` | полный заводской сброс |
 | GET/POST | `/api/device` | имя/инфо устройства (имя, версия, аптайм) |
@@ -834,9 +880,10 @@ flowchart TD
      (`MOTOR_CREEP_MIN_DUTY`), чтобы малые скорости реально трогали мотор.
 4. **Кикстарт** CV65 — короткий буст (120 мс) при трогании.
 5. **BEMF-коррекция** (необязательный слой поверх open-loop):
-   - контур включается только при `bemf_use=1`, готовом ADC, `rail > 300 мВ`,
-     applied > 1 и наличии **сохранённой** калибровочной кривой. Без кривой окно
-     выбега не выполняется и мотор едет чисто open-loop;
+   - контур включается при `bemf_use=1` (по умолчанию), готовом ADC,
+     `rail > 300 мВ`, applied > 1 и валидной кривой (сохранённой, а при её
+     отсутствии — встроенной `BEMF_CAL_BASE`). Без валидной кривой окно выбега
+     не выполняется и мотор едет чисто open-loop;
    - окно выбега: мост на `s_bemf_settle_us` переводится в Hi-Z, затем ADC1
      читает BEMF1/BEMF2 (3 пары с медианой в runtime, 41 пара в калибровке).
      Окно не форсируется на каждом тике при невалидном BEMF: каденция задаётся
@@ -1025,7 +1072,7 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 | `HIL-FN/HIL-FN-SWEEP/HIL-AUX-SWEEP` (UART/USB) | нажатие функции F0..F28 (`web_apply_function`) и прогон 9 световых выходов (F0F/F0R + AUX1..7) |
 | `HIL-ENGINE <0\|1>` / `HIL-SCHEME-SPEED <spd> <fwd>` (UART/USB) | вкл/выкл двигательный цикл схемы и подача скорости в звуковой движок |
 | `test/hil/run_hil.ps1` | HIL по USB: `SELFTEST`+`BEMF?`; с `-Actuate` — AUX/звук, `-Sweep` — все F и все AUX, `-MotorSpeed N` — мотор; код выхода 0/1 |
-| `test/hil/run_hil_web.ps1` | HIL по SoftAP: проверяет REST-эндпоинты (F0..F28, AUX effect+cfg, звук, громкость, CV, func-map, остановка мотора `speed=0`, mode, control source, device, BEMF, log); настройки возвращает |
+| `test/hil/run_hil_web.ps1` | HIL по сети (SoftAP или `-BaseUrl`): проверяет REST-эндпоинты (F0..F28, AUX effect+cfg, звук, громкость, CV, func-map, остановка мотора `speed=0`, mode, control source, device, BEMF, log); настройки возвращает |
 | `/api/log` + веб-журнал | события управления, ошибки, статусы |
 | `/api/storage` | свободное место |
 | core dump в разделе `coredump` | разбор падений |
@@ -1042,13 +1089,18 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 | `bootloader.bin` | 21 200 Б |
 | `partitions.bin` | 3 072 Б |
 | `ota_data_initial.bin` | 8 192 Б |
-| `firmware.bin` (`soft_decoder_v3.bin`, application) | 1 502 768 Б |
+| `firmware.bin` (`soft_decoder_v3.bin`, application) | 1 499 072 Б (`0x16DFC0`) |
 | OTA-слот приложения | 1 966 080 Б (`0x1E0000`) |
-| Свободно в слоте | 463 312 Б (23,6 %) |
+| Свободно в слоте | 467 008 Б (23,8 %) |
 
 Источник размеров — `release/manifest.json` (schema 1, version 0.38); таблица
 не дублирует ручные значения. Детальная разбивка по компонентам, секциям и
 стекам — в `build/soft_decoder_v3.map` после сборки и `idf.py size-components`.
+
+После аудита 2026-12-19 артефакты `release/` v0.38 пересобраны через
+`build_firmware.bat` и проверены `release_artifacts.py verify`; размеры в
+таблице соответствуют текущему `manifest.json`. Ход проверок — в
+`docs/audit_2026-12-19.md`.
 
 ### 17.2 Куда смотреть при росте ресурсов
 
@@ -1066,8 +1118,9 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 
 **Легко добавить:**
 
-- Новая команда/маршрут REST — `register_route()` в `web.c` (лимит
-  `max_uri_handlers = 64`, сейчас занято 62 — при новых следите за лимитом).
+- Новая команда/маршрут REST — запись в таблице `routes[]` в `web.c`
+  (68 записей, лимит `WEB_MAX_URI_HANDLERS = 96`; при новых следите за лимитом
+  и `_Static_assert`).
 - Новый эффект света — `auxio_effect_t` + `ch_duty()`/`ch_step()`.
 - Новый CV — прочитать в нужном месте через `settings_cv_read()` (массив
   `s_cv` уже 512 записей).
@@ -1077,9 +1130,10 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 
 **Ограничения/риски:**
 
-- Текущая сборка v0.38 — 1 502 768 Б (76,4 % OTA-слота `0x1e0000`, свободно
-  463 312 Б / 23,6 %). Рост кода и рабочих буферов требует повторного size/heap
-  контроля; release-артефакты нужно пересобрать после изменений.
+- Текущая опубликованная сборка v0.38 — 1 499 072 Б (76,2 % OTA-слота
+  `0x1e0000`, свободно 467 008 Б / 23,8 %, см. §17.1). Рост кода и рабочих
+  буферов требует повторного size/heap контроля; release-артефакты нужно
+  пересобирать после изменений.
 - **PSRAM включена** (2 МБ heap); крупные буферы могут уходить в неё, но не все
   (DMA-совместимость, `SPIRAM_MALLOC_ALWAYSINTERNAL`).
 - Внешняя NOR не форматируется автоматически — при повреждении FS нужен
@@ -1088,12 +1142,14 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
   только по USB — OTA её не обновляет. Обычная прошивка по USB (`idf_build.ps1
   -Flash`) таблицу перезапишет; полная очистка (`-Erase`) нужна лишь раз при
   переходе со старой разметки.
-- Wi-Fi — только SoftAP (STA/APSTA не реализованы), power management выключен.
+- Wi-Fi — точка доступа или клиент (STA с опциональной резервной AP); один
+  клиент AP, power management выключен, TX power 5..20 dBm.
 - DCC ISR level-3 на CPU1 — при переносе задач с ядра 1 возможны конфликты по
   приоритету/латентности.
 - Изменение веб-страницы только через `web_ui.html` (иначе перезапишется).
 - Графовый движок: до 192 `states` (не более 144 звучащих и 96 тихих),
-  250 `transitions`, 32 `effects`, 128 `assets`; JSON-проект
+  250 `transitions`, 32 `effects` (одновременно звучат не более 18: голоса
+  0..17; голос 18 — SELFTEST/HIL, 19 — двигатель), 128 `assets`; JSON-проект
   (до 128 КиБ) разбирается в heap, а не на стеке задач (главный стек — 16 КБ).
   При нехватке DRAM крупные буферы можно вынести в PSRAM. Loop-треки пока
   играются с перезапуском (бесшовность — задача предзагрузки P2).

@@ -80,4 +80,5 @@ python web_preview\test_mock_pack.py release\ADDITIPUS_sounds.asp
 
 The self-check runs the server, uploads the pack, and asserts the library size,
 the browser-playable `/sound-files/<name>` WAV, and that a malformed pack is
-rejected.
+rejected. It is also part of the host test runners (`firmware/test/run_tests.ps1`,
+`run_tests.sh`) and CI.

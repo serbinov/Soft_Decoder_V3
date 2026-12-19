@@ -41,6 +41,7 @@ jobs:
           python test/test_dcc28_sound_parity.py
           python test/test_boot_safe_pins.py
           python test/test_ota_compat.py
+          python ../web_preview/test_mock_pack.py
 
   sanitizers:
     name: Host tests (ASan + UBSan)
@@ -86,8 +87,10 @@ jobs:
           $pct = [double]::Parse($match.Groups[1].Value.Replace(",", "."),
                                 [Globalization.CultureInfo]::InvariantCulture)
           Write-Host ("First-party line coverage: {0:N2}%" -f $pct)
-          # Restored to 90.0 % after the branch/error-path test push (local 91.0 %).
-          if ($pct -lt 90.0) { throw "Coverage $pct% is below the 90.0% gate" }
+          # Raised after the 2026-12-19 audit: audio library/streaming, pack
+          # guards and sound runtime tests plus concurrency suites in coverage.ps1
+          # (local 94.9 %).
+          if ($pct -lt 93.0) { throw "Coverage $pct% is below the 93.0% gate" }
 
   static-analysis:
     name: Static analysis (cppcheck)
@@ -113,7 +116,7 @@ jobs:
             --suppress=syntaxError:components/pinmap/src/pinmap.c \
             --suppress=unknownMacro:components/web/src/web_settings_api.c \
             --suppress=unknownMacro:components/web/src/web_wifi.c \
-            --suppress=syntaxError:main/default_scheme_data.c \
+            --suppress=syntaxError:components/sound/src/default_scheme_data.c \
             --std=c11 --quiet \
             -I components/dcc/include \
             -I components/pinmap/include \

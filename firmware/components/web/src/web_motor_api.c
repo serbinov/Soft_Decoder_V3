@@ -14,8 +14,6 @@
 #include "motor.h"
 #include "sound.h"
 
-static const char *TAG_MOTOR = "web";
-
 typedef enum {
     MOTOR_UI_UNKNOWN = 0,
     MOTOR_UI_IDLE,

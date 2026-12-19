@@ -1,4 +1,4 @@
-﻿# Soft Decoder V3 — ADDITIPUS AURA-X
+# Soft Decoder V3 — ADDITIPUS AURA-X
 
 Прошивка DCC-декодера для моделей железных дорог на ESP32-S3 (ESP-IDF 6.0).
 Версия: **0.38** (`firmware/version.txt`).
@@ -10,6 +10,8 @@
 Совместимость OTA и платформы — [firmware/docs/OTA_COMPATIBILITY.md](firmware/docs/OTA_COMPATIBILITY.md).
 HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/docs/HIL_BOOT_SAFE.md).
 Решения по ревью безопасности — [firmware/docs/review_decisions_2026-11-24.md](firmware/docs/review_decisions_2026-11-24.md).
+Аудит текущего состояния, мёртвого кода и тестов — [firmware/docs/audit_2026-12-19.md](firmware/docs/audit_2026-12-19.md).
+Последний обзор кода и ручное UI-тестирование — [firmware/docs/review_2026-12-18.md](firmware/docs/review_2026-12-18.md), [firmware/docs/manual_ui_test_2026-12-18.md](firmware/docs/manual_ui_test_2026-12-18.md).
 
 ## Возможности
 
@@ -39,10 +41,11 @@ HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/doc
 - Эффекты AUX: включение/выключение, мигание (несколько режимов).
 
 **Звук**
-- Выход 22,05 кГц; PCM16 WAV 1–192 кГц, 1–2 канала. До 20 голосов: голос 19
-  зарезервирован под двигатель, эффектам доступны голоса 0..18 (до 19
-  одновременных эффектов). Допустимость формата не гарантирует throughput любой
-  комбинации файлов. Громкости: общая/двигатель/эффекты.
+- Выход 22,05 кГц; PCM16 WAV 1–192 кГц, 1–2 канала (в библиотеке также IMA
+  ADPCM, моно). 20 голосов: голос 19 зарезервирован под двигатель, голос 18 —
+  под SELFTEST/HIL, эффектам доступны голоса 0..17 (до 18 одновременных
+  эффектов). Допустимость формата не гарантирует throughput любой комбинации
+  файлов. Громкости: общая/двигатель/эффекты.
 - Загрузка звуков через веб и по COM (PROV); хранение на внешней NOR.
 - Пакетная загрузка звуков одним файлом: контейнер `.asp` (до 560 звуков,
   по умолчанию IMA ADPCM ~4×, `--pcm` для PCM16), собирается на ПК
@@ -65,8 +68,8 @@ HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/doc
   **Новый** создаёт пустой проект.
 - Метаданные слотов (имена/категории, карта F↔AUX) в манифесте `tracks.txt`,
   переживают полный сброс NVS.
-- CV30/CV114–CV116 сохранены для совместимости, но в 0.12 не влияют на
-  воспроизведение: rate/volume задаются в блоках, общая громкость — CV63
+- CV30/CV114–CV116 сохранены для совместимости, но в текущей версии не влияют
+  на воспроизведение: rate/volume задаются в блоках, общая громкость — CV63
   (`firmware/docs/cv_sound.md`).
 - CV-пространство — 512 ячеек (CV1..CV512). Реализованы decoder lock
   (CV15/16), consist-функции и разгон/торможение (CV21–CV24), trim (CV66/95);
@@ -80,9 +83,11 @@ HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/doc
   вкладка останавливает локомотив; внешние клиенты должны опрашивать не реже 10 с.
 - Изменяющие web-запросы принимают Host только IPv4/localhost/`*.local` (защита
   от DNS-rebinding).
-- Wi-Fi: только точка доступа SoftAP (без пароля, пока пользователь не задаст);
-  встроенный веб-сервер, captive portal (перехват DNS). Режим подключения
-  к роутеру (STA/APSTA) не реализован.
+- Wi-Fi: режим точки доступа (SoftAP; по умолчанию без пароля, пока
+  пользователь не задаст) или клиента (STA, опционально с резервной точкой
+  доступа после неудачного подключения); сканирование сетей, мощность
+  передатчика 5..20 dBm. Встроенный веб-сервер и captive portal (перехват DNS)
+  работают в обоих режимах; подробности — `firmware/docs/known_issues.md`.
 
 **Сервис**
 - Программирование CV в сервисном режиме DCC, сброс CV (CV8=8).
@@ -98,7 +103,7 @@ HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/doc
 |---|---|
 | Windows 10/11 + PowerShell 5.1 | обёртки `*.bat` / `*.ps1` |
 | Git | клонирование проекта и ESP-IDF |
-| Python 3.10+ | `install.bat` и `idf.py` (минимум для ESP-IDF 6.0) |
+| Python 3.10+ | `setup.ps1 -Install` (ставит ESP-IDF 6.0) и `idf.py` |
 | Интернет | первая установка ESP-IDF (~2 ГБ инструментов) |
 | (опц.) C-компилятор: TCC или gcc/clang в PATH | только host-тесты |
 
@@ -166,7 +171,8 @@ build_ota_with_sounds.ps1                           # составной OTA (п
 
 Скрипты прошивки/звуков: `flash_firmware_and_sounds.bat`, `provision_sounds.ps1`,
 `flash_standalone.ps1`, `read_bemf.ps1`, `bump_version.bat`.
-Звуковые скрипты читают WAV из папки `SOUND` рядом с репозиторием (`..\..\SOUND`).
+Звуковые скрипты ищут WAV в `<репозиторий>\SOUND`, затем в `..\..\SOUND`; для
+сборки `.asp` используется также `web_flasher\make_sound_pack.ps1`.
 
 ## OTA и обновление
 
@@ -239,30 +245,42 @@ setup.ps1            автонастройка окружения (ESP-IDF, .id
 Команды выполняются из каталога `firmware/`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File test\run_tests.ps1   # C + JS/Python suites (Unity + TCC/gcc)
-bash test/run_tests.sh                                        # Linux/CI C suites
+powershell -ExecutionPolicy Bypass -File test\run_tests.ps1   # C + JS/Python + preview-mock (Unity + gcc/TCC)
+bash test/run_tests.sh                                        # Linux/CI host suites
 bash test/run_tests.sh --sanitize                             # ASan + UBSan (CI)
 powershell -ExecutionPolicy Bypass -File test\coverage.ps1    # покрытие строк host-сборок (gcov)
 ```
 
-CI (`.github/workflows/host-tests.yml`) запускает C-наборы, JS/Python-тесты и
-отдельный job с ASan+UBSan.
+CI (`.github/workflows/host-tests.yml`) запускает C-наборы, JS/Python-тесты,
+preview-mock self-check и отдельный job с ASan+UBSan.
 
-Итоговый прогон 2026-11-24: полный host-набор (C + JS/Python) —
-**ALL TEST SUITES PASSED**; CI: ESP-IDF build, ASan/UBSan, Windows, cppcheck,
-coverage gate. Для JS нужен Node.js (проверено с 22.18); без него runner выдаёт
-предупреждение, а JS не считается проверенным.
+Итоговый прогон 2026-12-19 (после аудита): полный host-набор —
+**ALL TEST SUITES PASSED**:
+
+- 20 C-наборов, **1096 Unity-тестов**, 0 ошибок (`test_web` — 305,
+  `test_sound_graph` — 54);
+- `test_web_ui.js` — 47/47, `test_blocks_editor.js` — 85/85,
+  `test_pack_integration.js` — 9/9;
+- 7 Python-наборов — 33 теста, OK; `web_preview/test_mock_pack.py` — PASS
+  (включён в оба runner-скрипта и CI).
+
+Для JS нужен Node.js (проверено с 22.18); без него runner выдаёт предупреждение,
+а JS не считается проверенным.
 
 ```powershell
 node --test test\test_web_ui.js
 ```
 
-Покрытие (test\coverage.ps1, 2026-11-24): 91,0 %; гейт 90,0 % (поднят после добавления branch/error-path тестов).
-Считается как union исполняемых строк first-party исходников (`components/` +
-`main/`), попавших в gcov из host-сборок. Runtime `sound.c` покрыт только примерно на
-28,6 %; следующими целями являются `provision.c` и `web.c`. Это не покрытие
-всех ветвей, всего кода или физического поведения устройства; RTOS/аппаратная
-обвязка в host-gcov не входит. См. `ARCHITECTURE.md` §4.4.
+Покрытие (`test\coverage.ps1`, 2026-12-19): **94,9 % (13 390 / 14 108 строк)**;
+гейт 93,0 %. Считается как union исполняемых строк first-party исходников
+(`components/` + `main/`), попавших в gcov из всех 20 host-наборов, включая
+real-sync concurrency-наборы. После аудита добавлены тесты на `sound.c` (98,5 %),
+`web_audio_lib.c` (96,4 %), `web_audio_api.c` (95,4 %), восстановление пакетов
+(92,6 %) и ошибки импорта `web_pack.c` (81,9 %). Слабее всего сейчас
+`web_pack.c` — 81,9 %, `web_wifi.c` — 82,7 %, `provision.c` — 84,4 %,
+`track_recover.c` — 87,7 %, `web_http.c` — 88,2 %. Это не покрытие всех ветвей,
+всего кода или физического поведения устройства; RTOS/аппаратная обвязка в
+host-gcov не входит. См. `ARCHITECTURE.md` §4.4.
 
 Первый запуск скачает Unity (нужен Git/интернет). Компилятор ищется так:
 `$env:DCC_TEST_CC` → портативный TCC в `%TEMP%\tcc` → `gcc`/`clang` в PATH.

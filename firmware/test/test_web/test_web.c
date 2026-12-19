@@ -7725,6 +7725,655 @@ static void test_transfer_worker_feeds_twdt_on_received_bytes(void)
     TEST_ASSERT_FALSE(s_up_active);
 }
 
+/* ---------- audio library, preview and streaming (audit 2026-12-19) ---------- */
+
+static size_t make_adpcm_wave(uint8_t *out, size_t cap, uint8_t filler)
+{
+    TEST_ASSERT_TRUE(cap >= AUDIO_PACK_WAV_HDR_MAX + IMA_ADPCM_BLOCK_ALIGN);
+    size_t hlen = audio_pack_wav_header(out, cap, IMA_ADPCM_BLOCK_ALIGN, 22050, 1,
+                                       AUDIO_PACK_BITS_ADPCM);
+    TEST_ASSERT_EQUAL_UINT32(AUDIO_PACK_WAV_HDR_MAX, (uint32_t)hlen);
+    memset(out + hlen, filler, IMA_ADPCM_BLOCK_ALIGN);
+    return hlen + IMA_ADPCM_BLOCK_ALIGN;
+}
+
+static void test_web_audio_lib_helpers(void)
+{
+    char buf[64];
+    TEST_ASSERT_TRUE(web_name_is_wav("tone.wav"));
+    TEST_ASSERT_TRUE(web_name_is_wav("TONE.WAV"));
+    TEST_ASSERT_FALSE(web_name_is_wav("tone.wavx"));
+    TEST_ASSERT_FALSE(web_name_is_wav("wav"));
+    TEST_ASSERT_FALSE(web_name_is_wav(".wav"));
+    TEST_ASSERT_TRUE(web_name_reserved(".pbdir"));
+    TEST_ASSERT_TRUE(web_name_reserved("x.tmp"));
+    TEST_ASSERT_TRUE(web_name_reserved("X.TMP"));
+    TEST_ASSERT_FALSE(web_name_reserved("x.tmp.bak"));
+    TEST_ASSERT_TRUE(web_name_reserved("tracks.txt"));
+    TEST_ASSERT_TRUE(web_name_reserved("VOLUMES.TXT"));
+    TEST_ASSERT_FALSE(web_name_reserved("tone.wav"));
+    TEST_ASSERT_FALSE(web_name_reserved(NULL));
+    TEST_ASSERT_FALSE(web_name_reserved(""));
+
+    snprintf(buf, sizeof(buf), "Clip.WAV");
+    web_name_lower_wav(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("Clip.wav", buf);
+    snprintf(buf, sizeof(buf), "ab.WaV");
+    web_name_lower_wav(buf, 6U);
+    TEST_ASSERT_EQUAL_STRING("ab.WaV", buf);
+    web_name_lower_wav(buf, 7U);
+    TEST_ASSERT_EQUAL_STRING("ab.wav", buf);
+    snprintf(buf, sizeof(buf), "abc");
+    web_name_lower_wav(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("abc", buf);
+
+    TEST_ASSERT_TRUE(web_lib_base_name("Tone.WAV", buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_STRING("Tone", buf);
+    TEST_ASSERT_TRUE(web_lib_base_name("dir/My Tone.wav", buf, sizeof(buf)));
+    TEST_ASSERT_EQUAL_STRING("dir_My_Tone", buf);
+    TEST_ASSERT_FALSE(web_lib_base_name(".", buf, sizeof(buf)));
+    TEST_ASSERT_FALSE(web_lib_base_name("..", buf, sizeof(buf)));
+
+    TEST_ASSERT_EQUAL_UINT32(0, web_file_size("web_tmp/audio/absent.bin"));
+    write_fixture("web_tmp/audio/size.bin", "1234567", 7);
+    TEST_ASSERT_EQUAL_UINT32(7, web_file_size("web_tmp/audio/size.bin"));
+    TEST_ASSERT_TRUE(web_name_cmp("a", "b") < 0);
+    TEST_ASSERT_TRUE(web_name_cmp("b", "a") > 0);
+    TEST_ASSERT_EQUAL_INT(0, web_name_cmp("x", "x"));
+}
+
+static void test_web_audio_lib_resolve_and_volumes(void)
+{
+    write_fixture("web_tmp/audio/Tone.wav", "123456", 6);
+    char path[192];
+    TEST_ASSERT_TRUE(web_lib_resolve_path("Tone", path, sizeof(path)));
+    TEST_ASSERT_EQUAL_STRING("web_tmp/audio/Tone.wav", path);
+    TEST_ASSERT_FALSE(web_lib_resolve_path("Missing", path, sizeof(path)));
+    char longbase[80];
+    memset(longbase, 'a', sizeof(longbase) - 1U);
+    longbase[sizeof(longbase) - 1U] = '\0';
+    TEST_ASSERT_FALSE(web_lib_resolve_path(longbase, path, sizeof(path)));
+
+    web_vol_t v[2];
+    memset(v, 0, sizeof(v));
+    snprintf(v[0].name, sizeof(v[0].name), "Tone"); v[0].vol = 37;
+    snprintf(v[1].name, sizeof(v[1].name), "Other"); v[1].vol = 80;
+    TEST_ASSERT_EQUAL(ESP_OK, web_vol_save(v, 2));
+
+    web_vol_t loaded[4];
+    memset(loaded, 0, sizeof(loaded));
+    TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)web_vol_load(loaded, 4));
+    TEST_ASSERT_EQUAL_STRING("Tone", loaded[0].name);
+    TEST_ASSERT_EQUAL_UINT8(37, loaded[0].vol);
+    TEST_ASSERT_EQUAL_STRING("Other", loaded[1].name);
+    TEST_ASSERT_EQUAL_UINT8(80, loaded[1].vol);
+    TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)web_vol_load(loaded, 1));
+    uint8_t vol = 0;
+    TEST_ASSERT_TRUE(web_vol_get(loaded, 1, "Tone", &vol));
+    TEST_ASSERT_EQUAL_UINT8(37, vol);
+    TEST_ASSERT_FALSE(web_vol_get(loaded, 1, "Other", &vol));
+
+    const char *bad = "BADHEAD\n1\tx\n";
+    write_fixture("web_tmp/audio/volumes.txt", bad, strlen(bad));
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)web_vol_load(loaded, 4));
+    const char *raw = "AURAVOL1\n120\tloud\n-4\tquiet\n45\tmid\nno-tab\n50\t\n";
+    write_fixture("web_tmp/audio/volumes.txt", raw, strlen(raw));
+    memset(loaded, 0, sizeof(loaded));
+    TEST_ASSERT_EQUAL_UINT32(3, (uint32_t)web_vol_load(loaded, 4));
+    TEST_ASSERT_EQUAL_STRING("loud", loaded[0].name);
+    TEST_ASSERT_EQUAL_UINT8(100, loaded[0].vol);
+    TEST_ASSERT_EQUAL_STRING("quiet", loaded[1].name);
+    TEST_ASSERT_EQUAL_UINT8(0, loaded[1].vol);
+    TEST_ASSERT_EQUAL_STRING("mid", loaded[2].name);
+    TEST_ASSERT_EQUAL_UINT8(45, loaded[2].vol);
+
+    mock_fsync_ret = -1;
+    TEST_ASSERT_EQUAL(ESP_FAIL, web_vol_save(v, 2));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/volumes.txt.tmp"));
+    mock_fsync_ret = 0;
+    test_rename_fail_at = test_rename_calls + 1;
+    TEST_ASSERT_EQUAL(ESP_FAIL, web_vol_save(v, 2));
+    test_rename_fail_at = 0;
+
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_set("Tone", 55));
+    TEST_ASSERT_EQUAL_UINT8(55, audio_library_volume_lookup("Tone"));
+    TEST_ASSERT_EQUAL_UINT8(100, audio_library_volume_lookup("Missing"));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_set("Tone", 66));
+    TEST_ASSERT_EQUAL_UINT8(66, audio_library_volume_lookup("Tone"));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_set("New", 42));
+    TEST_ASSERT_EQUAL_UINT8(42, audio_library_volume_lookup("New"));
+
+    mock_storage_access_ret = ESP_FAIL;
+    TEST_ASSERT_EQUAL_UINT8(100, audio_library_volume_lookup("Tone"));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_library_volume_set("Tone", 77));
+    mock_storage_access_ret = ESP_OK;
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    TEST_ASSERT_EQUAL_UINT8(100, audio_library_volume_lookup("Tone"));
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, audio_library_volume_set("Tone", 77));
+    mock_alloc_fail_at = -1;
+    test_rename_fail_at = test_rename_calls + 1;
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_library_volume_set("Tone", 77));
+    test_rename_fail_at = 0;
+
+    FILE *vf = fopen("web_tmp/audio/volumes.txt", "w");
+    TEST_ASSERT_NOT_NULL(vf);
+    fputs("AURAVOL1\n", vf);
+    for (unsigned i = 0; i < AUDIO_PACK_MAX_FILES; ++i) {
+        fprintf(vf, "%u\tv%u\n", i % 101U, i);
+    }
+    fclose(vf);
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, audio_library_volume_set("overflow", 10));
+}
+
+static void test_web_wav_probe_paths(void)
+{
+    uint8_t wave[48];
+    make_pcm_wave(wave, 7);
+    write_fixture("web_tmp/audio/pcm.wav", wave, sizeof(wave));
+
+    uint16_t format = 0, channels = 0, block_align = 0, bits = 0, spb = 0;
+    uint32_t rate = 0, data_off = 0, data_len = 0;
+    FILE *f = fopen("web_tmp/audio/pcm.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                   &data_off, &data_len));
+    TEST_ASSERT_EQUAL_UINT16(1, format);
+    TEST_ASSERT_EQUAL_UINT16(1, channels);
+    TEST_ASSERT_EQUAL_UINT32(44100, rate);
+    TEST_ASSERT_EQUAL_UINT16(2, block_align);
+    TEST_ASSERT_EQUAL_UINT16(16, bits);
+    TEST_ASSERT_EQUAL_UINT16(0, spb);
+    TEST_ASSERT_EQUAL_UINT32(44, data_off);
+    TEST_ASSERT_EQUAL_UINT32(4, data_len);
+    fclose(f);
+
+    uint8_t adpcm[AUDIO_PACK_WAV_HDR_MAX + IMA_ADPCM_BLOCK_ALIGN];
+    size_t alen = make_adpcm_wave(adpcm, sizeof(adpcm), 0);
+    write_fixture("web_tmp/audio/adpcm.wav", adpcm, alen);
+    f = fopen("web_tmp/audio/adpcm.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_TRUE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                   &data_off, &data_len));
+    TEST_ASSERT_EQUAL_UINT16(0x0011U, format);
+    TEST_ASSERT_EQUAL_UINT16(1, channels);
+    TEST_ASSERT_EQUAL_UINT32(22050, rate);
+    TEST_ASSERT_EQUAL_UINT16(IMA_ADPCM_BLOCK_ALIGN, block_align);
+    TEST_ASSERT_EQUAL_UINT16(AUDIO_PACK_BITS_ADPCM, bits);
+    TEST_ASSERT_EQUAL_UINT16(IMA_ADPCM_SAMPLES_PER_BLOCK, spb);
+    TEST_ASSERT_EQUAL_UINT32(AUDIO_PACK_WAV_HDR_MAX, data_off);
+    TEST_ASSERT_EQUAL_UINT32(IMA_ADPCM_BLOCK_ALIGN, data_len);
+    fclose(f);
+
+    write_fixture("web_tmp/audio/short.wav", "RIFF", 4);
+    f = fopen("web_tmp/audio/short.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_FALSE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                    &data_off, &data_len));
+    fclose(f);
+
+    uint8_t wrong[16];
+    memset(wrong, 0, sizeof(wrong));
+    memcpy(wrong, "RIFX", 4);
+    memcpy(wrong + 8, "WAVE", 4);
+    write_fixture("web_tmp/audio/wrong.wav", wrong, sizeof(wrong));
+    f = fopen("web_tmp/audio/wrong.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_FALSE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                    &data_off, &data_len));
+    fclose(f);
+
+    uint8_t truncated[48];
+    make_pcm_wave(truncated, 9);
+    wr_le32(truncated + 40, 999U);
+    write_fixture("web_tmp/audio/truncated.wav", truncated, sizeof(truncated));
+    f = fopen("web_tmp/audio/truncated.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_FALSE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                    &data_off, &data_len));
+    fclose(f);
+
+    uint8_t dataonly[24];
+    memset(dataonly, 0, sizeof(dataonly));
+    memcpy(dataonly, "RIFF", 4); wr_le32(dataonly + 4, 16U);
+    memcpy(dataonly + 8, "WAVEdata", 8); wr_le32(dataonly + 16, 4U);
+    write_fixture("web_tmp/audio/dataonly.wav", dataonly, sizeof(dataonly));
+    f = fopen("web_tmp/audio/dataonly.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_FALSE(web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                                    &data_off, &data_len));
+    fclose(f);
+}
+
+static void test_audio_library_preview_endpoints(void)
+{
+    uint8_t wave[48];
+    make_pcm_wave(wave, 3);
+    write_fixture("web_tmp/audio/Tone.wav", wave, sizeof(wave));
+    write_fixture("web_tmp/audio/Other.WAV", wave, sizeof(wave));
+    write_fixture("web_tmp/audio/notes.txt", "x", 1);
+    web_vol_t vols[2];
+    memset(vols, 0, sizeof(vols));
+    snprintf(vols[0].name, sizeof(vols[0].name), "Tone"); vols[0].vol = 35;
+    snprintf(vols[1].name, sizeof(vols[1].name), "Other"); vols[1].vol = 60;
+    TEST_ASSERT_EQUAL(ESP_OK, web_vol_save(vols, 2));
+
+    httpd_req_t req = make_req(0);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_files_list_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"Tone.wav\""));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"Other.WAV\""));
+    TEST_ASSERT_NULL(strstr(mock_resp_body, "notes.txt"));
+    TEST_ASSERT_EQUAL_INT(0, mock_storage_access_leases);
+
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"count\":2,\"total\":2,\"preview\":\"\""));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "{\"name\":\"Other\",\"size\":48,\"vol\":60}"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "{\"name\":\"Tone\",\"size\":48,\"vol\":35}"));
+
+    set_query("name=Tone");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_EQUAL_STRING("Tone", s_preview_name);
+    TEST_ASSERT_EQUAL_STRING("web_tmp/audio/Tone.wav", mock_audio_last_path);
+    TEST_ASSERT_EQUAL_INT(1, mock_audio_voice_play_calls);
+    TEST_ASSERT_TRUE(mock_audio_owned_busy[s_preview_voice.voice]);
+
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_status_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"preview\":\"Tone\""));
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"preview\":\"Tone\""));
+
+    web_audio_preview_stop();
+    TEST_ASSERT_EQUAL_STRING("", s_preview_name);
+    TEST_ASSERT_FALSE(mock_audio_owned_busy[0]);
+
+    set_query("name=Tone");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_EQUAL_STRING("Tone", s_preview_name);
+
+    set_query("name=Tone&vol=44");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_EQUAL_UINT8(44, mock_audio_live_volume);
+    TEST_ASSERT_GREATER_THAN(0, mock_audio_live_volume_calls);
+    TEST_ASSERT_EQUAL_UINT8(44, audio_library_volume_lookup("Tone"));
+
+    reset_resp();
+    set_query("name=Tone&vol=101");
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    reset_resp();
+    set_query("name=.&vol=20");
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    reset_resp();
+    set_query("vol=20");
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+
+    set_query("name=Other");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_EQUAL_STRING("Other", s_preview_name);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_stop_post(&req));
+    TEST_ASSERT_EQUAL_STRING("", s_preview_name);
+    TEST_ASSERT_FALSE(mock_audio_owned_busy[0]);
+
+    s_actuation_ready = false;
+    set_query("name=Tone");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "actuation unavailable"));
+    s_actuation_ready = true;
+
+    mock_storage_access_ret = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_files_list_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "storage busy"));
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "storage busy"));
+    set_query("name=Tone&vol=50");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "save failed"));
+    mock_storage_access_ret = ESP_OK;
+
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_files_list_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    set_query("name=Tone&vol=50");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "save failed"));
+    mock_alloc_fail_at = -1;
+
+    set_query("name=Tone");
+    mock_audio_voice_play_ret = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":false"));
+    TEST_ASSERT_EQUAL_STRING("", s_preview_name);
+    TEST_ASSERT_FALSE(mock_audio_owned_busy[0]);
+    mock_audio_voice_play_ret = ESP_OK;
+
+    reset_resp();
+    set_query("name=.");
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+
+    set_query("name=Tone");
+    mock_graph_referenced = true;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_EQUAL_INT(409, atoi(mock_resp_status));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "saved sound scheme"));
+    mock_graph_referenced = false;
+
+    mock_graph_reference_err = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_EQUAL_INT(500, atoi(mock_resp_status));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "graph reference check failed"));
+    mock_graph_reference_err = ESP_OK;
+
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_EQUAL_INT(500, atoi(mock_resp_status));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "no memory"));
+    mock_alloc_fail_at = -1;
+
+    mock_tracks_load_ret = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_EQUAL_INT(500, atoi(mock_resp_status));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "tracks load failed"));
+    mock_tracks_load_ret = 0;
+
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_play_post(&req));
+    TEST_ASSERT_EQUAL_STRING("Tone", s_preview_name);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_library_delete_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/Tone.wav"));
+    TEST_ASSERT_EQUAL_STRING("", s_preview_name);
+    TEST_ASSERT_FALSE(mock_audio_owned_busy[0]);
+}
+
+static void test_sound_file_and_raw_streaming(void)
+{
+    uint8_t pcm[48];
+    make_pcm_wave(pcm, 0x21);
+    write_fixture("web_tmp/audio/Tone.wav", pcm, sizeof(pcm));
+    uint8_t adpcm[AUDIO_PACK_WAV_HDR_MAX + IMA_ADPCM_BLOCK_ALIGN];
+    size_t alen = make_adpcm_wave(adpcm, sizeof(adpcm), 0);
+    write_fixture("web_tmp/audio/Adpcm.wav", adpcm, alen);
+    write_fixture("web_tmp/audio/bad.wav", "notwav", 6);
+
+    httpd_req_t req = make_req(0);
+    req.uri = "/sound-files/Tone.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_STRING("audio/wav", mock_resp_type);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "Cache-Control: no-store"));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(pcm), (uint32_t)mock_resp_body_len);
+    TEST_ASSERT_EQUAL_MEMORY(pcm, mock_resp_body, sizeof(pcm));
+    TEST_ASSERT_EQUAL_INT(0, mock_storage_access_leases);
+
+    req.uri = "/api/audio/raw/Tone.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_STRING("application/octet-stream", mock_resp_type);
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)mock_resp_body_len);
+    TEST_ASSERT_EQUAL_MEMORY(pcm + 44, mock_resp_body, 4);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "X-Audio-Rate: 44100"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "X-Audio-Channels: 1"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "X-Audio-Bits: 16"));
+    TEST_ASSERT_EQUAL_INT(0, mock_storage_access_leases);
+
+    mock_alloc_calls = 0; mock_alloc_fail_at = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_UINT32(4, (uint32_t)mock_resp_body_len);
+    TEST_ASSERT_EQUAL_MEMORY(pcm + 44, mock_resp_body, 4);
+    mock_alloc_fail_at = -1;
+
+    req.uri = "/sound-files/Adpcm.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_STRING("audio/wav", mock_resp_type);
+    TEST_ASSERT_EQUAL_UINT32(44U + (uint32_t)IMA_ADPCM_SAMPLES_PER_BLOCK * 2U,
+                             (uint32_t)mock_resp_body_len);
+    TEST_ASSERT_EQUAL_MEMORY("RIFF", mock_resp_body, 4);
+    TEST_ASSERT_EQUAL_INT(0, mock_storage_access_leases);
+
+    req.uri = "/api/audio/raw/Adpcm.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_UINT32(IMA_ADPCM_BLOCK_ALIGN, (uint32_t)mock_resp_body_len);
+    TEST_ASSERT_EQUAL_MEMORY(adpcm + AUDIO_PACK_WAV_HDR_MAX, mock_resp_body, IMA_ADPCM_BLOCK_ALIGN);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "X-Audio-Bits: 4"));
+
+    req.uri = "/sound-files/bad.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    req.uri = "/api/audio/raw/bad.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+
+    req.uri = "/sound-files/Missing.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_404_NOT_FOUND, mock_resp_send_err_code);
+    req.uri = "/api/audio/raw/Missing.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_404_NOT_FOUND, mock_resp_send_err_code);
+
+    req.uri = "/sound-files/";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_404_NOT_FOUND, mock_resp_send_err_code);
+    req.uri = "/api/audio/raw/";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_404_NOT_FOUND, mock_resp_send_err_code);
+
+    mock_storage_access_ret = ESP_FAIL;
+    req.uri = "/sound-files/Tone.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    req.uri = "/api/audio/raw/Tone.wav";
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, sound_file_raw_get(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    mock_storage_access_ret = ESP_OK;
+}
+
+
+static void test_pack_orphan_and_corrupt_journal_recovery(void)
+{
+    mock_storage_is_mounted = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, web_storage_recovery());
+    mock_storage_is_mounted = 1;
+
+    /* No journal and no backups: a normal boot is a clean no-op. */
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+
+    /* An orphan backup directory is restored even without a journal. */
+    write_fixture("web_tmp/audio/orphan.wav", "NEW", 3);
+    MKDIR("web_tmp/audio/.pb_orphan");
+    write_fixture("web_tmp/audio/.pb_orphan/orphan.wav", "OLD", 3);
+    write_fixture("web_tmp/audio/.pb_orphan/bad-name", "x", 1);
+    write_fixture("web_tmp/audio/.pb_file", "x", 1);
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+    assert_fixture("web_tmp/audio/orphan.wav", "OLD", 3);
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/.pb_orphan/orphan.wav"));
+    TEST_ASSERT_GREATER_THAN(0, test_manifest_load_calls);
+    remove("web_tmp/audio/.pb_file");
+
+    /* A corrupt journal is dropped and the orphan scan still restores files. */
+    write_fixture(PACK_JOURNAL_PATH, "BAD", 3);
+    write_fixture("web_tmp/audio/corrupt.wav", "NEW2", 4);
+    MKDIR("web_tmp/audio/.pb_corrupt");
+    write_fixture("web_tmp/audio/.pb_corrupt/corrupt.wav", "OLD2", 4);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, web_storage_recovery());
+    TEST_ASSERT_FALSE(file_exists(PACK_JOURNAL_PATH));
+    assert_fixture("web_tmp/audio/corrupt.wav", "OLD2", 4);
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/.pb_corrupt/corrupt.wav"));
+}
+
+static void test_audio_pack_upload_guard_and_oom_errors(void)
+{
+    httpd_req_t req = make_req(0);
+
+    mock_storage_is_mounted = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "storage unavailable"));
+    mock_storage_is_mounted = 1;
+
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "invalid size"));
+
+    req = make_req(AUDIO_PACK_MAX_BYTES + 1);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "invalid size"));
+
+    static const char bad_header[16] = "not-a-valid-pack";
+    set_body(bad_header, sizeof(bad_header));
+    req = make_req(sizeof(bad_header));
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_400_BAD_REQUEST, mock_resp_send_err_code);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "invalid pack header"));
+
+    uint8_t pcm[16] = {0};
+    uint8_t pack[128];
+    size_t n = pack_test_build(pack, "new", pcm, sizeof(pcm));
+    set_body(pack, n);
+    req = make_req(n);
+    for (int fail_at = 0; fail_at <= 2; ++fail_at) {
+        mock_alloc_calls = 0;
+        mock_alloc_fail_at = fail_at;
+        reset_resp();
+        TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+        TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+        TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "no mem"));
+    }
+    mock_alloc_fail_at = -1;
+}
+
+static void test_audio_pack_upload_invalid_embedded_scheme(void)
+{
+    uint8_t pcm[16] = {0};
+    uint8_t pack[256];
+    const char *bad_scheme = "not-json";
+    size_t n = pack_test_build_scheme(pack, "new", pcm, sizeof(pcm),
+                                      bad_scheme, strlen(bad_scheme));
+    set_body(pack, n);
+    httpd_req_t req = make_req(n);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_STRING("400 Bad Request", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "embedded scheme"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/new.wav"));
+    TEST_ASSERT_EQUAL_UINT32(0, mock_graph_save_calls);
+}
+
+static void test_audio_pack_upload_graph_reference_guards(void)
+{
+    uint8_t pcm[16] = {0};
+    uint8_t pack[128];
+    uint8_t wave[AUDIO_PACK_WAV_HDR_MAX + sizeof(pcm)];
+    size_t whl = audio_pack_wav_header(wave, sizeof(wave), sizeof(pcm), 22050, 1, 16);
+    TEST_ASSERT_EQUAL_UINT32(AUDIO_PACK_WAV_HDR_LEN, (uint32_t)whl);
+    memcpy(wave + whl, pcm, sizeof(pcm));
+
+    /* Reference-check failures and a referenced replacement must not delete
+     * the old WAV library. */
+    write_fixture("web_tmp/audio/new.wav", "OLDWAV", 6);
+    size_t n = pack_test_build(pack, "new", pcm, sizeof(pcm));
+    set_body(pack, n);
+    httpd_req_t req = make_req(n);
+
+    mock_graph_reference_err = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "graph reference check failed"));
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/new.wav"));
+    mock_graph_reference_err = ESP_OK;
+
+    n = pack_test_build(pack, "other", pcm, sizeof(pcm));
+    set_body(pack, n);
+    req = make_req(n);
+    mock_graph_referenced = true;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "graph asset referenced"));
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/new.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/other.wav"));
+
+    n = pack_test_build(pack, "new", pcm, sizeof(pcm));
+    set_body(pack, n);
+    req = make_req(n);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "graph asset would change"));
+    assert_fixture("web_tmp/audio/new.wav", "OLDWAV", 6);
+
+    /* An identical replacement of a referenced asset is allowed. */
+    write_fixture("web_tmp/audio/new.wav", wave, whl + sizeof(pcm));
+    set_body(pack, n);
+    req = make_req(n);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    assert_fixture("web_tmp/audio/new.wav", wave, whl + sizeof(pcm));
+
+    /* A newly added name that an external project already references fails
+     * closed even when the old library is empty. */
+    remove("web_tmp/audio/new.wav");
+    n = pack_test_build(pack, "extra", pcm, sizeof(pcm));
+    set_body(pack, n);
+    req = make_req(n);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_EQUAL_STRING("409 Conflict", mock_resp_status);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "graph asset referenced"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/extra.wav"));
+    mock_graph_referenced = false;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -8025,5 +8674,14 @@ int main(void)
     RUN_TEST(test_stalled_worker_supervisor_releases_gate);
     RUN_TEST(test_transfer_wdt_feeds_only_on_bytes);
     RUN_TEST(test_transfer_worker_feeds_twdt_on_received_bytes);
+    RUN_TEST(test_web_audio_lib_helpers);
+    RUN_TEST(test_web_audio_lib_resolve_and_volumes);
+    RUN_TEST(test_web_wav_probe_paths);
+    RUN_TEST(test_audio_library_preview_endpoints);
+    RUN_TEST(test_sound_file_and_raw_streaming);
+    RUN_TEST(test_pack_orphan_and_corrupt_journal_recovery);
+    RUN_TEST(test_audio_pack_upload_guard_and_oom_errors);
+    RUN_TEST(test_audio_pack_upload_invalid_embedded_scheme);
+    RUN_TEST(test_audio_pack_upload_graph_reference_guards);
     return UNITY_END();
 }

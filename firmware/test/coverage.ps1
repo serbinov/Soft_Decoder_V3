@@ -10,6 +10,7 @@ param([string[]]$Only = @(), [switch]$Sanitize)
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
+$onWindows = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
 $tmp = Join-Path $env:TEMP "dcc_cov"
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -66,7 +67,8 @@ $inc = @(
 $suites = @("test_dcc", "test_settings", "test_motor", "test_auxio",
             "test_web_util", "test_track", "test_audio", "test_pinmap",
             "test_track_manifest", "test_storage", "test_track_recover", "test_provision",
-            "test_selftest", "test_web", "test_sound_graph", "test_sound_graph_store", "test_audio_pack", "test_main")
+            "test_selftest", "test_web", "test_sound_graph", "test_sound_graph_store",
+            "test_audio_pack", "test_main", "test_concurrency", "test_motor_concurrency")
 if ($Only.Count -gt 0) {
     foreach ($name in $Only) {
         if ($name -notin $suites) { throw "Unknown test suite: $name" }
@@ -89,7 +91,15 @@ foreach ($suite in $suites) {
     Push-Location $work
     $extra = @()
     if ($Sanitize) { $extra = @("-fsanitize=address", "-fsanitize=undefined", "-g") }
-    & $cc $inc $names "$unitySrc\unity.c" $extra $libFlags --coverage -w -o $exe *> $null
+    $suiteFlags = @()
+    if ($suite -eq "test_concurrency" -or $suite -eq "test_motor_concurrency") {
+        $suiteFlags += "-DMOCK_FREERTOS_REAL_SYNC"
+        if (-not $onWindows) { $suiteFlags += "-pthread" }
+    }
+    if ($suite -eq "test_motor_concurrency") {
+        $suiteFlags += "-I$root\test\test_motor"
+    }
+    & $cc $inc $names "$unitySrc\unity.c" $suiteFlags $extra $libFlags --coverage -w -o $exe *> $null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) {
         Pop-Location; Write-Host "BUILD FAILED: $suite"; $failed++; continue
     }

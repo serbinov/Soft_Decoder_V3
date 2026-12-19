@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -1661,21 +1661,6 @@ async function wizStart(){
   finally{wizBusy=false;if(b)b.disabled=false;}
 }
 
-async function wizFactory(){
-  if(wizBusy)return;
-  if(!confirm(t('wiz_confirm_factory')))return;
-  wizBusy=true;
-  try{
-    var d=await api('/api/bemf/calibrate?reset=1',{method:'POST',timeout:4000});
-    if(!d||!d.ok)throw new Error(d&&d.error?d.error:t('failed'));
-    wizSavedLow=null;
-    log(t('tag_bemf'),t('wiz_reset_done'));
-    wizGo(1);
-    bemfDiscoverTries=5;loadBemfCal();
-  }catch(e){log(t('tag_bemf'),t('err_prefix')+e.message);}
-  finally{wizBusy=false;}
-}
-
 function wizBack(){stopBemfLow();wizGo(1);}
 /* Step 3 exit: after a failed/timeout run the calibration is already inactive
  * and the old Cancel button is (correctly) disabled, so the user needs a plain
@@ -1830,7 +1815,6 @@ function wizFinish(d){
   setText('wiz_low_mode',s?(s.lowPacket?t('wiz_packets'):t('wiz_low_mode_cont')):'—');
   wizGo(4);
 }
-function wizRestart(){wizGo(1);}
 function wizRetry(){
   if(wizBusy||bemfActive||bemfCommandBusy||bemfUnknown)return;
   wizLastStartError='';
@@ -2453,71 +2437,6 @@ function hmacSha256(key,msg){
   opad.set(sha256Bytes(ipad),64);
   return sha256Bytes(opad);
 }
-function pbkdf2Sha256(pw,salt,iterations,dkLen){
-  var key=pw.length>64?sha256Bytes(pw):pw;
-  var ipad=new Uint8Array(64),opad=new Uint8Array(64);
-  for(var i=0;i<64;i++){var kb=i<key.length?key[i]:0;ipad[i]=kb^0x36;opad[i]=kb^0x5c;}
-  var IV=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-          0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
-  var buf=new Uint8Array(128), w=new Uint32Array(64), H=new Uint32Array(8);
-  function compress(off){
-    for(var i=0;i<16;i++)w[i]=((buf[off+i*4]<<24)|(buf[off+i*4+1]<<16)|(buf[off+i*4+2]<<8)|buf[off+i*4+3])>>>0;
-    for(var i=16;i<64;i++){
-      var s0=(rotr32(w[i-15],7)^rotr32(w[i-15],18)^(w[i-15]>>>3))>>>0;
-      var s1=(rotr32(w[i-2],17)^rotr32(w[i-2],19)^(w[i-2]>>>10))>>>0;
-      w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;
-    }
-    var a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
-    for(var i=0;i<64;i++){
-      var S1=(rotr32(e,6)^rotr32(e,11)^rotr32(e,25))>>>0;
-      var ch=((e&f)^((~e)&g))>>>0;
-      var t1=(h+S1+ch+SHA256_K[i]+w[i])>>>0;
-      var S0=(rotr32(a,2)^rotr32(a,13)^rotr32(a,22))>>>0;
-      var maj=((a&b)^(a&c)^(b&c))>>>0;
-      var t2=(S0+maj)>>>0;
-      h=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
-    }
-    H[0]=(H[0]+a)>>>0;H[1]=(H[1]+b)>>>0;H[2]=(H[2]+c)>>>0;H[3]=(H[3]+d)>>>0;
-    H[4]=(H[4]+e)>>>0;H[5]=(H[5]+f)>>>0;H[6]=(H[6]+g)>>>0;H[7]=(H[7]+h)>>>0;
-  }
-  function hmacFast(msg,msgLen,out){
-    buf.fill(0);buf.set(ipad,0);buf.set(msg,64);buf[64+msgLen]=0x80;
-    var bits=(64+msgLen)*8;
-    buf[120]=(bits>>>24)&255;buf[121]=(bits>>>16)&255;buf[122]=(bits>>>8)&255;buf[123]=bits&255;
-    for(var i=0;i<8;i++)H[i]=IV[i];
-    compress(0);compress(64);
-    for(var i=0;i<8;i++){
-      buf[64+i*4]=(H[i]>>>24)&255;buf[65+i*4]=(H[i]>>>16)&255;
-      buf[66+i*4]=(H[i]>>>8)&255;buf[67+i*4]=H[i]&255;
-    }
-    buf.set(opad,0);buf[96]=0x80;buf.fill(0,97,120);
-    var obits=(64+32)*8;
-    buf[120]=(obits>>>24)&255;buf[121]=(obits>>>16)&255;buf[122]=(obits>>>8)&255;buf[123]=obits&255;
-    for(var i=0;i<8;i++)H[i]=IV[i];
-    compress(0);compress(64);
-    for(var i=0;i<8;i++){
-      out[i*4]=(H[i]>>>24)&255;out[i*4+1]=(H[i]>>>16)&255;
-      out[i*4+2]=(H[i]>>>8)&255;out[i*4+3]=H[i]&255;
-    }
-  }
-  var out=new Uint8Array(dkLen),offset=0,block=1;
-  var msg=new Uint8Array(salt.length+4);
-  msg.set(salt);
-  var u=new Uint8Array(32),u2=new Uint8Array(32),t=new Uint8Array(32);
-  while(offset<dkLen){
-    msg[salt.length]=(block>>>24)&255;msg[salt.length+1]=(block>>>16)&255;
-    msg[salt.length+2]=(block>>>8)&255;msg[salt.length+3]=block&255;
-    hmacFast(msg,msg.length,u);t.set(u);
-    for(var i=1;i<iterations;i++){
-      hmacFast(u,32,u2);
-      for(var j=0;j<32;j++)t[j]^=u2[j];
-      var swap=u;u=u2;u2=swap;
-    }
-    var n=Math.min(32,dkLen-offset);out.set(t.subarray(0,n),offset);offset+=n;block++;
-  }
-  return out;
-}
-
 function wordsFromBytes(bytes){
   var words=new Uint32Array(bytes.length>>2);
   for(var i=0;i<words.length;i++)words[i]=readU32LE(bytes,i*4);

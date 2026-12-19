@@ -118,7 +118,6 @@ static const char *TAG = "motor";
 #define BEMF_TARGET_FULL_FRAC  0.90f
 
 #define CAL_MAX_POINTS         MOTOR_BEMF_CAL_MAX_POINTS
-#define CAL_MIN_POINTS         2U
 #define CAL_MIN_END_FRAC       SETTINGS_BEMF_CAL_MIN_END_FRAC
 #define CAL_MIN_RISE_FRAC      32U
 #define CAL_REST_DIV           32U
@@ -2072,8 +2071,9 @@ static bool cal_window_probe(uint32_t generation, motor_bemf_profile_t *profile)
 }
 
 /* AUTO: start at the user's measured crawl (exact CV2 duty), find the BEMF at
- * that point, sweep to 95% for the maximum, and store a straight line between
- * speed 1 and speed 126. The low anchor is the measured BEMF so the PID can
+ * that point, and sweep to 95% for the maximum. Samples are smoothed into a
+ * monotonic multi-point curve anchored at speed 1 and speed 126 (top capped
+ * at CAL_MIN_FULL_FRAC). The low anchor is the measured BEMF so the PID can
  * run from the first movement. */
 static bool cal_run_sweep(uint32_t generation, settings_bemf_cal_t *cal,
                           motor_bemf_profile_t *profile)

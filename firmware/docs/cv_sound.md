@@ -5,11 +5,11 @@ version, mirrors `version.txt`); CV8 = 8 triggers a CV factory reset.
 
 | CV | Name | Default | Meaning |
 |---|---|---|---|
-| 63 | Master volume (alias) | 20 | Bidirectional alias of the persisted master volume (`mvol`). Read/write via the normal CV API; applied by the audio mixer. |
+| 63 | Master volume (alias) | 51 (20 %) | Bidirectional alias of the persisted master volume (`mvol`); CV value is 0..255 and 51 corresponds to 20 %. Read/write via the normal CV API; applied by the audio mixer. |
 | 30 | Sound options (legacy) | 0 | Stored for compatibility; the graph engine does not read it. |
-| 114 | Chuff / exhaust rate (legacy) | 57 | Stored for compatibility; not consumed in 0.30. |
-| 115 | Bell ring rate (legacy) | 5 | Stored for compatibility; not consumed in 0.30. |
-| 116 | Dynamic brake rate (legacy) | 30 | Stored for compatibility; not consumed in 0.30. |
+| 114 | Chuff / exhaust rate (legacy) | 57 | Stored for compatibility; the graph engine does not read it. |
+| 115 | Bell ring rate (legacy) | 5 | Stored for compatibility; the graph engine does not read it. |
+| 116 | Dynamic brake rate (legacy) | 30 | Stored for compatibility; the graph engine does not read it. |
 
 ## Current sound control (0.38)
 

@@ -894,7 +894,6 @@ const nid=(p,ids)=>{let i=1;while(ids.includes(p+i))i++;return p+i;};
 function ensureGraph(g){if(!g.blocks)g.blocks=[];if(!g.links)g.links=[];if(!g.texts)g.texts=[];return g;}
 function schemeById(id){return (project&&Array.isArray(project.schemes))?project.schemes.find(s=>s&&s.id===id):null;}
 function activeScheme(){if(!project||!Array.isArray(project.schemes))return null;let s=schemeById(activeSchemeId);if(!s)s=project.schemes[0]||null;if(s)activeSchemeId=s.id;return s;}
-function curGraph(){if(viewMode==="scheme"){const s=activeScheme();if(s)return ensureGraph(s);}return ensureGraph(project.mix);}
 function installGraphAccessors(p){
   const pick=()=>{
     if(viewMode==="scheme"){
@@ -1585,8 +1584,6 @@ function _compileFlat(){
     }
     return null;
   };
-  const chainStartCond=id=>triggerCondOf(id);
-  const chainStartFn=id=>{const c=triggerCondOf(id);return c&&(c.type==="fn_press"||c.type==="fn_on")?c.fn:null;};
   const reverseCond=c=>{if(!c)return null;if(c.type==="engine_on")return{type:"engine_off"};if(c.type==="fn_press")return{type:"fn_release",fn:c.fn};if(c.type==="fn_on")return{type:"fn_off",fn:c.fn};if(c.type==="fn_off")return{type:"fn_on",fn:c.fn};if(c.type==="dir_fwd")return{type:"dir_rev"};if(c.type==="dir_rev")return{type:"dir_fwd"};if(c.type==="speed")return{type:"engine_off"};return null;};
   /* Stop condition after the start event. The DCC function state is latching:
      a toggle sends fn_press when it turns on and fn_release on the next
@@ -5151,17 +5148,6 @@ async function playFile(name){
     }
   }catch(e){previewAudio=null;previewName="";setStatus(t("st_not_playing")+e.message);}
 }
-/* Play a file in the browser and resolve when it finishes. */
-function playPc(name){
-  return new Promise(resolve=>{
-    try{
-      const a=new Audio("/sound-files/"+encodeURIComponent(name));a.volume=0.8;
-      let done=false;const fin=()=>{if(!done){done=true;resolve();}};
-      a.onended=fin;a.onerror=fin;
-      const p=a.play();if(p&&p.catch)p.catch(fin);
-    }catch(e){resolve();}
-  });
-}
 function primaryFile(b){
   return blockFiles(b)[0]||b.files.idle||(b.files.random||[]).filter(Boolean)[0]||
          ((b.bands||[]).find(x=>x.file)||{}).file||"";
@@ -5565,7 +5551,6 @@ function deleteSelected(){
 }
 let clip=null,pasteCount=0;
 function recalcBands(b){const n=(b.bands||[]).length;if(!n)return;b.bands.forEach((x,i)=>{x.from=Math.round(i*100/n);x.to=Math.round((i+1)*100/n);});}
-function recalcRun(b){const n=(b.run||[]).length;if(!n)return;b.run.forEach((x,i)=>{x.from=Math.round(i*100/n);x.to=Math.round((i+1)*100/n);});}
 function cloneBlock(src,dx,dy){
   if((BY_TYPE[src.type]||{}).kind==="input"&&nextFn(project)<0){setStatus(t("st_all_fns_used"));return null;}
   const b=JSON.parse(JSON.stringify(src));

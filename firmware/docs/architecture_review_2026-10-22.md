@@ -1,5 +1,8 @@
 # Architecture review, 2026-10-22
 
+> Исторический документ ревью. Часть находок закрыта в v0.29–v0.38; актуальные
+> ограничения — `known_issues.md`, свежий аудит — `audit_2026-12-19.md`.
+
 Scope: current `main` firmware (`firmware/`), sound block editor, web control,
 DCC callbacks, maintenance/OTA and the host test harness. This is a working
 document: findings are kept with stable IDs and updated as fixes land.

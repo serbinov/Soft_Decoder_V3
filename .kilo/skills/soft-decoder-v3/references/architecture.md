@@ -1,4 +1,4 @@
-# Архитектура Soft_Decoder_V3 (0.12)
+# Архитектура Soft_Decoder_V3 (0.38)
 
 Референс для правок. Точные константы, стеки и приоритеты всегда сверяйте с
 исходниками (`firmware/CMakeLists.txt` фиксирует бюджет задач). Полное описание
@@ -25,7 +25,7 @@
 | `dcc` | очередь полупериодов | 10 | 8192 | `dcc.c`, CPU1 |
 | `dcc_ack` | запрос ACK | 5 | 2048 | `dcc.c` |
 | `motor` | 10 мс | 7 | 3072 | `motor.c` |
-| `bemf_cal` | по запросу | 6 | 3072 | `motor.c` |
+| `bemf_cal` | по запросу | 6 | 4096 | `motor.c` |
 | `track_adc` | 50 мс | 7 | 3072 | `track.c` |
 | `audio_mix` | блок 256 сэмплов (~11,6 мс) | 7 | 4096 | `audio.c`, CPU1 |
 | `sound` | 20 мс | 6 | 4096 | `sound.c`, CPU1 |
@@ -33,8 +33,9 @@
 | `settings` (persistence) | 100 мс | 3 | 4096 | `app_main.c` |
 | `aux_fx` | 20 мс | 6 | 3072 | `auxio.c` |
 | `dns_hijack` | UDP :53 | 9 | 4096 | `web_wifi.c` |
-| `web_transfer` | upload/OTA | 6 | 16384 | `web.c` |
-| `prov_listen` | UART | 4 | 8192 | `provision.c` |
+| `web_tx_sup` | события | 4 | 3072 | `web_transfer.c` |
+| `web_transfer` | upload/OTA | 6 | 16384 | `web_transfer.c` |
+| `prov_listen` | UART | 4 | 24576 | `provision.c` |
 | `wifi_off` | 10 с (опц.) | 4 | 3072 | `web_wifi.c` |
 | httpd 80/81 | запросы | IDF | 16384/4096 | `esp_http_server` |
 
@@ -54,13 +55,18 @@ CPU1 может ухудшить латентность ISR/аудио.
    `web_apply_function()` → `func_eval_ex()` по `func_binding_t` → AUX/свет и
    логика; при активном графе звук идёт через `sound_function()`, а не через
    legacy-слоты.
-4. **BEMF.** Калибровка: preflight (статический сенсор, поиск первого
-   движения, полярность) → adaptive window при первой движущейся скорости →
-   curve (open-loop точки, settle, samples, повторы) → dwell по умолчанию
-   1000 мс на новую точку → сохранение. Потолок/пропуски дают валидированную
-   частичную кривую (≥2 точек, последняя доля ≥51/1024), иначе `CURVE`.
-5. **Хранилище.** NVS (`decoder`): конфиг, `cv_record`, треки, категории,
-   F-привязки, AUX cfg, `bemf_cal`, `bemf_use`, `bemf_win`. LittleFS:
+4. **BEMF.** Контур включён по умолчанию; без сохранённой кривой
+   используется заводская `BEMF_CAL_BASE`, без валидной кривой мотор едет
+   open-loop. Калибровка: контроль покоя (остаточная ЭДС ≤ rail/32) → подбор
+   settle-окна 200..20000 мкс на 20% duty → PWM-свип 5..95% шагом 5% (старт не
+   ниже duty CV2), 2 с на шаг и 3 замера с интервалом 100 мс → сглаженная
+   монотонная кривая до 16 точек (скорости 1..126) + таблица feed-forward duty.
+   Требования сохранения: ≥2 точек, последняя доля ≥51/1024, рост ≥32/1024,
+   иначе `NO_RISE`/`CURVE`; старая кривая не перезаписывается.
+5. **Хранилище.** NVS (`decoder`): конфиг (включая `w_role`, `txp`,
+   `sta_on/sta_fb/sta_ssid/sta_pass`, `cv63x`, `rail_off`), `cv_record`, треки,
+   категории, F-привязки (+ `func_bind_ver`), AUX cfg, `bemf_cal`, `bemf_duty`,
+   `bemf_use`, `bemf_win`, `recover`. LittleFS:
    `/userdata/audio/*.wav`, `tracks.txt` (манифест метаданных), `volumes.txt`,
    `selection`, ревизии графа, `.packjournal`. Манифест переживает сброс NVS и
    восстанавливает имена/категории/карту F↔AUX.
@@ -72,7 +78,7 @@ CPU1 может ухудшить латентность ISR/аудио.
 7. **UART-провижининг.** `provision_listener_start()` ловит `PROV`, ставит
    флаг и перезагружает; `provision_try()` на следующем boot после
    `PROV-CONFIRM` стирает внешнюю NOR, принимает `PUT <slot> <size> <label>`
-   (до 20) или `PACK <size>` (`PACK-DATA` кадрами 32 КБ, до 400 звуков),
+   (до 20) или `PACK <size>` (`PACK-DATA` кадрами 32 КБ, до 560 звуков),
    пишет метаданные и перезагружается. Wi-Fi не используется.
 
 ## Модель звукового графа
@@ -82,8 +88,9 @@ CPU1 может ухудшить латентность ISR/аудио.
   `sound_graph_runner.c`, хранит ревизии `sound_graph_store.c`.
 - **State** — звук/тишина + `loop`, `volume`, `rate`, `loops`, `set_var`.
   **Transition** — source/target, priority, `immediate|after_sample`, условие.
-  **Engine** — входная F-клавиша (`engine_fn`), `engine_hold` (hold вместо
-  toggle), `hysteresis` по скорости. **Effect** — F-триггер → entry state.
+  **Engine** — поле `engine`/`engine_fn` сохранено для совместимости; редактор
+  всегда шлёт `fn=255`, двигатель работает постоянно, `hysteresis` — по скорости.
+  **Effect** — F-триггер → entry state.
 - Условия: F press/release/on/off, engine on/off, speed, accel, decel,
   sample done, direction, random, timeout, variable compare, state enter.
 - Лимиты из `sound_graph.h`: 192 states (≤144 звучащих, ≤96 тихих), 250
@@ -124,7 +131,7 @@ CPU1 может ухудшить латентность ISR/аудио.
 | Звук-граф | `components/sound/src/sound*.c` | `sg_parse/validate`, `sg_runner_tick/function/power`, `sg_store_*`, `sound_function`, `sound_set_speed`, `sound_engine_power` |
 | Аудио | `components/audio/src/audio.c` | `audio_voice_alloc/play/release_owned`, `audio_voice_set_rate_owned`, `audio_validate_wav`, `audio_inspect_wav` |
 | AUX | `components/auxio/src/auxio.c` | `auxio_set_enabled`, `auxio_set_effect`, `auxio_config` |
-| Веб | `components/web/src/web.c` | `web_init`, `web_apply_function`, `web_motion_changed`, `mutation_dispatch`, `web_maintenance_begin/end`, `graph_*_post`, `audio_pack_upload_post`, `ota_update_post` |
+| Веб | `components/web/src/web*.c` | `web_init`, `web_apply_function` (`web_func.c`), `web_motion_changed`, `mutation_dispatch`, `web_maintenance_begin/end` (`web_control.c`), `graph_*_post`, `audio_pack_upload_post`, `ota_update_post` |
 | Wi-Fi | `components/web/src/web_wifi.c` | `wifi_start`, `start_dns_hijack`, `wifi_start_auto_off`, `captive_handler` |
 | Настройки | `components/settings/src/settings.c` | `settings_load/save`, `settings_cv_*`, `settings_bemf_*`, `settings_manifest_*`, `settings_recovery_*` |
 | Хранилище | `components/storage/src/storage.c` | `storage_mount/format`, `storage_access_begin/end`, `storage_maintenance_begin/end`, `storage_is_quiescent` |
@@ -133,13 +140,16 @@ CPU1 может ухудшить латентность ISR/аудио.
 
 ## Принятые ограничения
 
-- Wi-Fi только SoftAP, один клиент; STA/APSTA не реализованы. Пароль AP по
-  умолчанию пуст; API/OTA/удаление файлов без аутентификации — AP и есть граница.
+- Wi-Fi: точка доступа или клиент (STA, опционально с резервной AP), один
+  клиент AP; сканирование использует APSTA. Пароль AP по умолчанию пуст;
+  API/OTA/удаление файлов без аутентификации — пароль сети и есть граница.
 - CV1..CV512; индексированные CV257+ и RailCom не реализованы. CV33..CV46 не
   используются: F→AUX задаётся редактором. CV12..14, CV28, CV31/32, CV105/106
   хранятся без влияния. CV30/114–116 — legacy-резерв, граф их не читает.
-- `func_binding_t.mode` и `FUNC_FLAG_DUCK` сохраняются для формата, но legacy-
-  режимы/ducking в рантайме не исполняются. Слоты 1..20 — совместимость.
+- `func_binding_t.mode` и `FUNC_FLAG_DUCK` сохраняются для формата, но
+  legacy-режимы и per-binding ducking в рантайме не исполняются; графовый движок
+  автоматически приглушает двигатель до 40% при любом звучащем эффекте. Слоты
+  1..20 — совместимость.
 - Без внешней NOR звук отключён; автоматического форматирования нет.
 - BEMF-цель — доля rail, не RPM; достаточность gap/ceiling не доказана.
 - `web_log_event()` до `web_init()` теряет сообщения журнала.

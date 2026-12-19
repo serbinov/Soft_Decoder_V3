@@ -990,6 +990,7 @@ Host tests: `test/run_tests.ps1` green, `test/coverage.ps1` first-party 100 %.
 Новые — сверху.
 
 <!-- AUTO-LOG -->
+- 2026-12-19 (v0.38) — fix: close audit findings, raise host coverage to 94.9% and rebuild v0.38
 - 2026-12-19 (v0.38) — chore: remove temporary inspection script
 - 2026-12-19 (v0.38) — release: v0.38 — readable simulator events with F command, effect name and WAV file
 - 2026-12-19 (v0.37) — release: v0.37 — log the WAV file name for function-triggered sounds

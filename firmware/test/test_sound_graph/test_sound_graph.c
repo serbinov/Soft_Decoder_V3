@@ -27,12 +27,35 @@ static audio_completion_t s_audio_completion;
 static audio_voice_state_t s_audio_voice_state;
 static unsigned s_audio_play_calls;
 static unsigned s_audio_release_calls;
+/* Runtime-test observation and failure injection for sound.c. */
+static unsigned s_audio_generation_calls;
+static unsigned s_audio_owned_calls;
+static unsigned s_audio_rate_calls;
+static uint16_t s_audio_last_rate;
+static uint8_t s_audio_last_play_volume;
+static uint8_t s_audio_last_generation_volume;
+static unsigned s_audio_live_volume_calls;
+static uint8_t s_audio_last_live_voice;
+static uint8_t s_audio_live_volume[AUDIO_MAX_VOICES];
+static bool s_audio_play_generation_fail;
+static bool s_audio_alloc_fail;
+static bool s_audio_play_owned_fail;
+static bool s_audio_rate_fail;
+static uint8_t s_motor_applied_speed;
+static bool s_motor_applied_forward = true;
+static uint8_t s_settings_engine_volume;
+static uint8_t s_settings_effects_volume = 100;
+static esp_err_t s_settings_load_rc = ESP_OK;
+static const char *s_storage_root = ".";
 
 esp_err_t audio_voice_play_generation(uint8_t voice, const char *path, bool loop,
                                       uint8_t volume, audio_voice_handle_t *out)
 {
-    (void)path; (void)loop; (void)volume;
+    (void)path; (void)loop;
     ++s_audio_play_calls;
+    ++s_audio_generation_calls;
+    s_audio_last_generation_volume = volume;
+    if (s_audio_play_generation_fail) { return ESP_FAIL; }
     s_audio_completion = AUDIO_COMPLETION_NONE;
     s_audio_voice_state = AUDIO_VOICE_PENDING;
     if (out != NULL) { *out = (audio_voice_handle_t){voice, s_audio_play_calls}; }
@@ -41,13 +64,17 @@ esp_err_t audio_voice_play_generation(uint8_t voice, const char *path, bool loop
 esp_err_t audio_voice_alloc_owned(audio_voice_handle_t *out)
 {
     if (out == NULL) { return ESP_ERR_INVALID_ARG; }
+    if (s_audio_alloc_fail) { return ESP_ERR_NO_MEM; }
     *out = (audio_voice_handle_t){0, ++s_audio_play_calls};
     return ESP_OK;
 }
 esp_err_t audio_voice_play_owned(audio_voice_handle_t *handle, const char *path,
                                  bool loop, uint8_t volume)
 {
-    (void)path; (void)loop; (void)volume;
+    (void)path; (void)loop;
+    if (s_audio_play_owned_fail) { return ESP_FAIL; }
+    ++s_audio_owned_calls;
+    s_audio_last_play_volume = volume;
     s_audio_completion = AUDIO_COMPLETION_NONE;
     s_audio_voice_state = AUDIO_VOICE_PENDING;
     if (handle != NULL) { handle->generation = ++s_audio_play_calls; }
@@ -60,8 +87,10 @@ void audio_voice_release_owned(audio_voice_handle_t handle)
 }
 esp_err_t audio_voice_set_rate_owned(audio_voice_handle_t handle, uint16_t permille)
 {
-    (void)handle; (void)permille;
-    return ESP_OK;
+    (void)handle;
+    ++s_audio_rate_calls;
+    s_audio_last_rate = permille;
+    return s_audio_rate_fail ? ESP_FAIL : ESP_OK;
 }
 audio_voice_state_t audio_voice_get_state(audio_voice_handle_t handle)
 {
@@ -75,20 +104,26 @@ audio_completion_t audio_voice_completion(audio_voice_handle_t handle)
 }
 esp_err_t audio_voice_set_volume_live(uint8_t voice, uint8_t volume)
 {
-    (void)voice; (void)volume;
+    ++s_audio_live_volume_calls;
+    s_audio_last_live_voice = voice;
+    if (voice < AUDIO_MAX_VOICES) { s_audio_live_volume[voice] = volume; }
     return ESP_OK;
 }
 esp_err_t settings_load(settings_config_t *cfg)
 {
-    if (cfg != NULL) { memset(cfg, 0, sizeof(*cfg)); }
-    return ESP_OK;
+    if (cfg != NULL) {
+        memset(cfg, 0, sizeof(*cfg));
+        cfg->engine_volume = s_settings_engine_volume;
+        cfg->effects_volume = s_settings_effects_volume;
+    }
+    return s_settings_load_rc;
 }
 void motor_get_applied_speed(uint8_t *speed, bool *forward)
 {
-    if (speed != NULL) { *speed = 0; }
-    if (forward != NULL) { *forward = true; }
+    if (speed != NULL) { *speed = s_motor_applied_speed; }
+    if (forward != NULL) { *forward = s_motor_applied_forward; }
 }
-const char *storage_get_root(void) { return "."; }
+const char *storage_get_root(void) { return s_storage_root; }
 
 static sg_graph_t *g;
 static sg_runner_t *r;
@@ -124,6 +159,22 @@ void setUp(void)
     s_audio_completion = AUDIO_COMPLETION_NONE;
     s_audio_voice_state = AUDIO_VOICE_FINISHED;
     s_audio_play_calls = s_audio_release_calls = 0;
+    s_audio_generation_calls = s_audio_owned_calls = s_audio_rate_calls = 0;
+    s_audio_last_rate = 0;
+    s_audio_last_play_volume = s_audio_last_generation_volume = 0;
+    s_audio_live_volume_calls = 0;
+    s_audio_last_live_voice = 0xFF;
+    memset(s_audio_live_volume, 0, sizeof(s_audio_live_volume));
+    s_audio_play_generation_fail = false;
+    s_audio_alloc_fail = false;
+    s_audio_play_owned_fail = false;
+    s_audio_rate_fail = false;
+    s_motor_applied_speed = 0;
+    s_motor_applied_forward = true;
+    s_settings_engine_volume = 100;
+    s_settings_effects_volume = 100;
+    s_settings_load_rc = ESP_OK;
+    s_storage_root = ".";
     g = calloc(1,sizeof(*g)); r = calloc(1,sizeof(*r));
     TEST_ASSERT_NOT_NULL(g); TEST_ASSERT_NOT_NULL(r);
     TEST_ASSERT_EQUAL(ESP_OK,sg_parse(minimal,strlen(minimal),g,&diagnostic));
@@ -1068,6 +1119,282 @@ static void test_condition_json_rejections(void)
     snprintf(buf,sizeof(buf),"%s\"states\":[{\"id\":\"off\",\"name\":\"off\",\"file\":\"\",\"loop\":false,\"volume\":100,\"rate\":1000,\"setVar\":0,\"setValue\":40000},{\"id\":\"go\",\"name\":\"go\",\"file\":\"g.wav\",\"loop\":false,\"volume\":100,\"rate\":1000}],\"transitions\":[],\"effects\":[],\"assets\":[],\"editor\":{\"x\":1}}",head);
     TEST_ASSERT_NOT_EQUAL(ESP_OK,sg_parse(buf,strlen(buf),g,&diagnostic));
 }
+static void test_sound_runtime_api_playback_and_ducking(void)
+{
+    int32_t val = 0;
+    sound_graph_prepared_t *prepared = NULL;
+
+    /* Before sound_init(): lockless helpers must stay inert. */
+    TEST_ASSERT_FALSE(sound_variable_get(0, NULL));
+    TEST_ASSERT_FALSE(sound_variable_get(0, &val));
+    TEST_ASSERT_FALSE(sound_enabled());
+    TEST_ASSERT_FALSE(sound_graph_active());
+    TEST_ASSERT_FALSE(sound_graph_function_used(29));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, sound_set_inhibited(true));
+    sound_request_stop();
+    sound_tick();
+    TEST_ASSERT_FALSE(atomic_load(&s_stop_requested));
+
+    /* Fault state and invalid prepare arguments. */
+    sound_graph_fail_closed();
+    TEST_ASSERT_TRUE(sound_enabled());
+    TEST_ASSERT_TRUE(sound_graph_active());
+    sound_function(2, true);
+    sound_tick();
+    sound_graph_deactivate();
+    TEST_ASSERT_FALSE(sound_enabled());
+    TEST_ASSERT_FALSE(sound_graph_active());
+    sound_function(2, false);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sound_graph_prepare(g, "test", 1, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sound_graph_prepare(NULL, "test", 1, &prepared));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sound_graph_prepare(g, "bad", 1, &prepared));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, sound_graph_install(g, "bad", 1));
+    sound_graph_prepared_free(NULL);
+    sound_graph_commit(NULL);
+
+    /* Init failures: mutex, then task creation; then success and second-init guard. */
+    mock_mutex_create_fail = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, sound_init());
+    mock_mutex_create_fail = 0;
+    mock_task_create_ok = 0;
+    s_settings_load_rc = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, sound_init());
+    mock_task_create_ok = 1;
+    s_settings_load_rc = ESP_OK;
+    s_settings_engine_volume = 120;
+    s_settings_effects_volume = 45;
+    TEST_ASSERT_EQUAL(ESP_OK, sound_init());
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, sound_init());
+    TEST_ASSERT_NOT_NULL(s_lock);
+    TEST_ASSERT_EQUAL_UINT8(100, s_engine_volume);
+    TEST_ASSERT_EQUAL_UINT8(45, s_effects_volume);
+    sound_set_volumes(50, 200);
+    TEST_ASSERT_EQUAL_UINT8(50, s_engine_volume);
+    TEST_ASSERT_EQUAL_UINT8(100, s_effects_volume);
+
+    /* Inhibit admission: lock timeout, enter/leave. */
+    mock_sem_take_fail = 1;
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, sound_set_inhibited(true));
+    mock_sem_take_fail = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, sound_set_inhibited(true));
+    TEST_ASSERT_TRUE(s_inhibited);
+    TEST_ASSERT_EQUAL(ESP_OK, sound_set_inhibited(false));
+    TEST_ASSERT_FALSE(s_inhibited);
+
+    /* Build a graph with engine, one F2 effect and F3 file-target transitions. */
+    reset_model();
+    state("run", "run.wav", true);
+    edge("off", "run", 1, SG_ENGINE_ON, 0, SG_IMMEDIATE);
+    state("fx_off", "", false);
+    state("fx_on", "fx.wav", false);
+    add_effect("fx1", "fx_off", 2);
+    edge("fx_off", "fx_on", 1, SG_FN_ON, 2, SG_IMMEDIATE);
+    edge("fx_on", "fx_off", 1, SG_FN_OFF, 2, SG_IMMEDIATE);
+    state("sw_src", "", false);
+    edge("off", "sw_src", 2, SG_FN_ON, 10, SG_IMMEDIATE);
+    state("dup1", "dup.wav", false);
+    state("dup2", "dup.wav", false);
+    state("dup3", "longer.wav", false);
+    edge("sw_src", "dup1", 1, SG_FN_ON, 3, SG_IMMEDIATE);
+    edge("sw_src", "dup2", 2, SG_FN_ON, 3, SG_IMMEDIATE);
+    edge("sw_src", "dup3", 3, SG_FN_ON, 3, SG_IMMEDIATE);
+    g->variable_count = 5;
+    snprintf(g->variables[0].name, SG_VAR_NAME_CAP, "v"); g->variables[0].kind = SG_VAR_USER;
+    snprintf(g->variables[1].name, SG_VAR_NAME_CAP, "spd"); g->variables[1].kind = SG_VAR_SPEED;
+    snprintf(g->variables[2].name, SG_VAR_NAME_CAP, "fwd"); g->variables[2].kind = SG_VAR_FORWARD;
+    snprintf(g->variables[3].name, SG_VAR_NAME_CAP, "mov"); g->variables[3].kind = SG_VAR_MOVING;
+    snprintf(g->variables[4].name, SG_VAR_NAME_CAP, "eng"); g->variables[4].kind = SG_VAR_ENGINE;
+
+    /* Holding F2 before install primes the new graph from the retained levels. */
+    sound_function(2, true);
+    sound_function(29, true);
+    TEST_ASSERT_TRUE(s_fn_state[2]);
+    TEST_ASSERT_EQUAL(ESP_OK, sound_graph_install(g, "test", 7));
+    TEST_ASSERT_NOT_NULL(s_graph_runner);
+    TEST_ASSERT_TRUE(s_graph_runner->armed);
+    TEST_ASSERT_TRUE((s_graph_runner->fn_levels & (UINT32_C(1) << 2)) != 0);
+    sound_graph_prime_functions(0);
+    TEST_ASSERT_FALSE(s_graph_runner->armed);
+    TEST_ASSERT_FALSE(s_fn_state[2]);
+
+    sound_graph_status_t st;
+    sound_graph_status_get(&st);
+    TEST_ASSERT_TRUE(st.active);
+    TEST_ASSERT_FALSE(st.fault);
+    TEST_ASSERT_EQUAL_STRING("test", st.id);
+    TEST_ASSERT_EQUAL_UINT32(7, st.revision);
+    sound_graph_status_get(NULL);
+    TEST_ASSERT_TRUE(sound_graph_function_used(1));
+    TEST_ASSERT_TRUE(sound_graph_function_used(2));
+    TEST_ASSERT_TRUE(sound_graph_function_used(3));
+    TEST_ASSERT_FALSE(sound_graph_function_used(4));
+    TEST_ASSERT_FALSE(sound_graph_function_used(29));
+
+    char files[32];
+    TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)sound_graph_function_files(3, true, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_STRING("dup.wav,longer.wav", files);
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(3, false, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_STRING("", files);
+    char tiny[10];
+    TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)sound_graph_function_files(3, true, tiny, sizeof(tiny)));
+    TEST_ASSERT_EQUAL_STRING("dup.wav,l", tiny);
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(3, true, NULL, sizeof(files)));
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(3, true, files, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(29, true, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)sound_graph_function_files(2, true, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_STRING("fx.wav", files);
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(2, false, files, sizeof(files)));
+
+    /* Built-in and user variables. */
+    s_graph_runner->vars[0] = 37;
+    TEST_ASSERT_TRUE(sound_variable_get(0, &val));
+    TEST_ASSERT_EQUAL_INT32(37, val);
+    sound_set_speed(64, false);
+    TEST_ASSERT_TRUE(sound_variable_get(1, &val));
+    TEST_ASSERT_EQUAL_INT32(64, val);
+    TEST_ASSERT_TRUE(sound_variable_get(2, &val));
+    TEST_ASSERT_EQUAL_INT32(0, val);
+    TEST_ASSERT_TRUE(sound_variable_get(3, &val));
+    TEST_ASSERT_EQUAL_INT32(1, val);
+    TEST_ASSERT_TRUE(sound_variable_get(4, &val));
+    TEST_ASSERT_EQUAL_INT32(0, val);
+    TEST_ASSERT_FALSE(sound_variable_get(5, &val));
+    sound_engine_power(true);
+    TEST_ASSERT_TRUE(sound_variable_get(4, &val));
+    TEST_ASSERT_EQUAL_INT32(1, val);
+
+    /* Engine and effect playback, rate/volume scaling, ducking and mute. */
+    sound_set_volumes(80, 50);
+    sound_set_speed(64, true);
+    s_audio_play_calls = s_audio_release_calls = 0;
+    s_audio_generation_calls = s_audio_owned_calls = s_audio_rate_calls = 0;
+    s_audio_live_volume_calls = 0;
+    memset(s_audio_live_volume, 0, sizeof(s_audio_live_volume));
+    sound_tick();
+    TEST_ASSERT_EQUAL_UINT(1, s_audio_generation_calls);
+    TEST_ASSERT_EQUAL_UINT8(60, s_audio_last_generation_volume);
+    TEST_ASSERT_EQUAL_UINT16(1200, s_audio_last_rate);
+    TEST_ASSERT_EQUAL_UINT8(60, s_audio_live_volume[19]);
+    sound_tick();
+    TEST_ASSERT_EQUAL_UINT8(60, s_audio_live_volume[19]);
+
+    sound_function(2, true);
+    sound_tick();
+    TEST_ASSERT_EQUAL_UINT(1, s_audio_owned_calls);
+    TEST_ASSERT_EQUAL_UINT8(37, s_audio_last_play_volume);
+    TEST_ASSERT_EQUAL_UINT16(1200, s_audio_last_rate);
+    sound_tick();
+    TEST_ASSERT_EQUAL_UINT8(24, s_audio_live_volume[19]);
+    TEST_ASSERT_EQUAL_UINT8(37, s_audio_live_volume[0]);
+
+    sound_set_logic(true, false, false, false, 0);
+    sound_tick();
+    TEST_ASSERT_EQUAL_UINT8(0, s_audio_live_volume[19]);
+    TEST_ASSERT_EQUAL_UINT8(0, s_audio_live_volume[0]);
+
+    /* Hold/notch/coast/dynamic-brake clamp paths without crashing. */
+    sound_set_logic(false, true, false, false, 4);
+    sound_set_speed(100, true);
+    sound_tick();
+    sound_set_logic(false, false, false, false, 0);
+    sound_set_logic(false, false, true, false, 0);
+    sound_tick();
+    sound_set_logic(false, false, false, true, 0);
+    sound_tick();
+    sound_set_logic(false, false, false, false, -100);
+    sound_tick();
+    sound_set_logic(false, false, false, false, 100);
+    sound_tick();
+    sound_set_logic(false, false, false, false, 0);
+    sound_function(2, false);
+    sound_tick();
+
+    /* Play failure paths: engine voice, effect alloc/play, rate and path size. */
+    sound_stop_all();
+    sound_set_volumes(80, 50);
+    sound_engine_power(true);
+    sound_set_speed(64, true);
+    s_audio_play_generation_fail = true;
+    sound_tick();
+    TEST_ASSERT_TRUE(s_graph_runner->channels[0].failed);
+    s_audio_play_generation_fail = false;
+
+    sound_stop_all();
+    sound_engine_power(true);
+    sound_set_speed(64, true);
+    s_audio_alloc_fail = true;
+    sound_function(2, true);
+    sound_tick();
+    TEST_ASSERT_TRUE(s_graph_runner->channels[1].retry_play);
+    TEST_ASSERT_FALSE(s_graph_runner->channels[1].failed);
+    s_audio_alloc_fail = false;
+
+    sound_stop_all();
+    sound_engine_power(true);
+    sound_set_speed(64, true);
+    s_audio_play_owned_fail = true;
+    sound_tick();
+    TEST_ASSERT_TRUE(s_graph_runner->channels[1].failed);
+    s_audio_play_owned_fail = false;
+
+    sound_stop_all();
+    sound_engine_power(true);
+    sound_set_speed(64, true);
+    s_audio_rate_fail = true;
+    sound_tick();
+    TEST_ASSERT_TRUE(s_graph_runner->channels[0].failed);
+    s_audio_rate_fail = false;
+
+    static const char long_root[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    sound_stop_all();
+    sound_engine_power(true);
+    sound_set_speed(64, true);
+    s_storage_root = long_root;
+    sound_tick();
+    TEST_ASSERT_TRUE(s_graph_runner->channels[0].failed);
+    s_storage_root = ".";
+
+    /* The 20 ms task path, stop request, and fail-closed ownership. */
+    sound_set_speed(0, true);
+    sound_stop_all();
+    sound_engine_power(true);
+    s_motor_applied_speed = 64;
+    s_motor_applied_forward = true;
+    s_task_iter_cap = 2;
+    s_audio_generation_calls = 0;
+    sound_task(NULL);
+    s_task_iter_cap = 0;
+    TEST_ASSERT_GREATER_THAN(0, s_audio_generation_calls);
+    TEST_ASSERT_EQUAL_UINT8(sound_speed_from_dcc128(64), s_speed);
+    s_motor_applied_speed = 0;
+    sound_request_stop();
+    TEST_ASSERT_TRUE(atomic_load(&s_stop_requested));
+    sound_tick();
+    TEST_ASSERT_FALSE(atomic_load(&s_stop_requested));
+
+    sound_graph_fail_closed();
+    TEST_ASSERT_TRUE(s_graph_fault);
+    TEST_ASSERT_TRUE(sound_enabled());
+    sound_function(2, true);
+    sound_tick();
+    char out[16];
+    TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)sound_graph_function_files(2, true, out, sizeof(out)));
+    sound_graph_deactivate();
+    TEST_ASSERT_FALSE(sound_graph_active());
+    TEST_ASSERT_FALSE(s_graph_fault);
+    sound_function(2, false);
+
+    /* Leave the module as the other tests expect (the host task is a no-op). */
+    sound_stop_all();
+    s_inhibited = false;
+    atomic_store(&s_stop_requested, false);
+    memset(s_fn_state, 0, sizeof(s_fn_state));
+    s_lock = NULL;
+}
+
 int main(void)
 {
     UNITY_BEGIN(); RUN_TEST(test_parse_minimal_and_draft); RUN_TEST(test_parse_engine_no_fkey_and_hold); RUN_TEST(test_parse_editor_boolean_and_effect_metadata); RUN_TEST(test_duplicate_keys_and_malformed_json);
@@ -1095,5 +1422,6 @@ int main(void)
     RUN_TEST(test_variable_model_validation); RUN_TEST(test_set_variable_validation);
     RUN_TEST(test_var_cmp_validation); RUN_TEST(test_runner_var_cmp_builtins_and_operators);
     RUN_TEST(test_variable_json_rejections); RUN_TEST(test_condition_json_rejections);
+    RUN_TEST(test_sound_runtime_api_playback_and_ducking);
     return UNITY_END();
 }

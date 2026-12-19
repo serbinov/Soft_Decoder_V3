@@ -39,10 +39,11 @@
 3. PID: rail >300 мВ, валидный BEMF, ненулевая скорость, нет калибровки; при
    потере feedback duty не растёт (bounded hold ≤100 мс, затем coast/fault).
    Не ослабляйте rail/ADC/saturation/plausibility проверки.
-4. Калибровка: preflight (стоящий локомотив, статический сенсор, полярность) →
-   optimal window → curve; dwell по умолчанию 1000 мс (max 5000). Плохая кривая
-   не заменяет предыдущую; частичная кривая — только по правилам (≥2 точек,
-   последняя доля ≥51/1024), иначе `CURVE`.
+4. Калибровка: контроль покоя → подбор settle-окна 200..20000 мкс на 20% duty →
+   PWM-свип 5..95% шагом 5% (старт от duty CV2) → сглаженная монотонная кривая
+   до 16 точек + таблица feed-forward duty. Плохая кривая не заменяет
+   предыдущую; сохранение — только по правилам (≥2 точек, последняя доля
+   ≥51/1024, рост ≥32/1024), иначе `NO_RISE`/`CURVE`.
 5. Любое изменение safety-порогов — только со стендовыми данными; приложите
    `BEMF-RAW`/`BEMF-COAST` и укажите двигатель.
 
@@ -64,7 +65,7 @@
 2. Engine: `engine_fn`, `engine_hold`, `hysteresis`; F13+ и Fx-триггеры не
    должны дублировать эффекты. Граф не командует мотором — только читает
    applied speed/direction.
-3. Аудио: 20 голосов, голос 19 — движок, эффектам 0..18; I2S 22050 Гц, моно,
+3. Аудио: 20 голосов: 19 — движок, 18 — SELFTEST/HIL, эффектам 0..17; I2S 22050 Гц, моно,
    блок 256. Проверяйте stale handles/generation, EOF → переalloc, rate
    500..3000 permille, анти-щёлчок фейд.
 4. Ошибки I2S/декодера не должны «залипать» канал: `SG_AUDIO_IDLE` освобождает
@@ -82,10 +83,11 @@
 `firmware/main/app_main.c`, `firmware/test/test_settings/`, `test_track_manifest/`,
 `test_storage/`, `test_track_recover/`, `test_web/`, `test_main/`.
 
-1. NVS namespace `decoder`; ключи: `wifi_mode`, `ap_*`, `auto_off`, `mvol/evol/fvol`,
-   `slot`, `csrc`, `dev_name`, `cv_record`, legacy `cv`/`cv_crc`, `tracks`,
-   `track_cat`, `func_map`, `func_bind`, `aux_cfg`, `bemf_cal`, `bemf_use`,
-   `bemf_win` (100..2000 мкс), `recover`.
+1. NVS namespace `decoder`; ключи: `wifi_mode`, `w_role`, `ap_*`, `auto_off`,
+   `txp`, `sta_on`, `sta_fb`, `sta_ssid`, `sta_pass`, `mvol/evol/fvol`, `cv63x`,
+   `slot`, `csrc`, `rail_off`, `dev_name`, `cv_record`, legacy `cv`/`cv_crc`,
+   `tracks`, `track_cat`, `func_map`, `func_bind`, `func_bind_ver`, `aux_cfg`,
+   `bemf_cal`, `bemf_duty`, `bemf_use`, `bemf_win` (100..20000 мкс), `recover`.
 2. `cv_record` версионирован и CRC32; legacy `cv` — FNV-1a. Не меняйте layout без
    миграции и теста old→new.
 3. LittleFS: `/userdata/audio/*.wav`, `tracks.txt`, `volumes.txt`, `selection`,
@@ -93,7 +95,7 @@
    `recover` повторяет все metadata keys.
 4. Зарезервированные имена upload: `.pb*`, `*.tmp`, `tracks.txt`, `volumes.txt`.
    Не разрешайте пользователю их создать.
-5. Pack: journal `.packjournal` (`AURAPKJ1`, PREPARED/COMMITTED) пишется и
+5. Pack: journal `.packjournal` (`AURAPKJ3`, PREPARED/COMMITTED) пишется и
    fsync до перемещения старой библиотеки; COMMITTED — после NVS+manifest.
    Recovery best-effort; не удаляйте backup/journal при неуверенности.
 6. Форматирование внешней NOR — только явно и с подтверждением.
@@ -119,9 +121,11 @@
    `textContent`), не вставляйте данные в HTML без экранирования.
 5. Maintenance/lease: тяжёлые FS-операции — под `web_maintenance_begin()` и
    `storage_access_begin()`; не держите их во время аудио.
-6. Wi-Fi только SoftAP; captive DNS; не добавляйте STA/APSTA и не расширяйте
-   CORS (исключение — read-only `/progress` на порту 81).
-7. Лимит httpd — 64 обработчика (занято ~62); новый маршрут проверяйте на лимит.
+6. Wi-Fi: точка доступа или клиент (STA, опционально с резервной AP); captive
+   DNS; сканирование использует APSTA. Не расширяйте CORS (исключение —
+   read-only `/progress` на порту 81).
+7. Лимит httpd — 96 обработчиков (`WEB_MAX_URI_HANDLERS`), занято 68 записей;
+   новый маршрут проверяйте по лимиту и `_Static_assert`.
 
 ```powershell
 & .\firmware\test\run_tests.ps1 -Only test_web,test_web_util,test_main
@@ -160,7 +164,7 @@ python firmware\test\test_sound_editor_assets.py
 
 1. UART: `PROV` → подтверждение `PROV-CONFIRM` → стирание внешней NOR. `PUT
    <slot> <size> <label>` — до 20 слотов; `PACK <size>` + `PACK-DATA` по 32 КБ —
-   до 400 звуков. Не меняйте порядок подтверждения/стирания.
+   до 560 звуков. Не меняйте порядок подтверждения/стирания.
 2. После `PROV`/`-Erase` теряются NVS/настройки; это требует явного согласия.
 3. **COM3 pitfall:** не хардкодьте COM3 (старые команды/примеры могут уйти не
    на тот порт). Скрипты ищут ESP32-S3 по VID_303A/PID_1001; `-Port` задавайте явно.

@@ -23,7 +23,6 @@
  * the default. 20 dBm is the chip maximum; 5 dBm is useful for a workbench. */
 #define WIFI_TX_MIN_DBM       5U
 #define WIFI_TX_MAX_DBM       20U
-#define WIFI_TX_DEFAULT_DBM   10U
 /* Free the single-client slot after this many idle seconds (default 300). */
 #define WIFI_AP_INACTIVE_SEC 120
 #define WIFI_STA_RETRY_US     (15LL * 1000000LL)

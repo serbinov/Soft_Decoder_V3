@@ -399,7 +399,7 @@ esp_err_t wifi_post(httpd_req_t *req)
         strncpy(next.ap_ip, buf, sizeof(next.ap_ip) - 1);
         next.ap_ip[sizeof(next.ap_ip) - 1] = '\0';
     }
-    /* AP-only: the HTTP port is fixed at 80 and the captive portal is always on. */
+    /* HTTP is served on the AP interface at fixed port 80; captive portal is always on. */
     parse_u8(query, "auto_off_min", &next.auto_off_min);
     uint8_t fallback = 0;
     if (parse_u8(query, "sta_fallback", &fallback)) {

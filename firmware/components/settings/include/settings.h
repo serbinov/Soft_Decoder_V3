@@ -69,7 +69,7 @@ typedef struct {
 } settings_func_map_t;
 
 typedef struct {
-    uint8_t wifi_mode;          /* 0=off, nonzero=Wi-Fi on (SoftAP always) */
+    uint8_t wifi_mode;          /* 0=off, nonzero=Wi-Fi on (role selects AP/client) */
     uint8_t wifi_role;          /* 0=access point, 1=client (STA + AP backup) */
     char ap_ssid[SETTINGS_SSID_MAX];
     char ap_password[SETTINGS_PASS_MAX];
@@ -269,7 +269,7 @@ esp_err_t settings_bemf_use_load(bool *out_enabled);
 esp_err_t settings_bemf_use_save(bool enabled);
 
 /* Adaptive BEMF measurement window: the delay after PWM-off before the sample
- * is taken. Default is the legacy 1000 us; the accepted range is 100..2000 us.
+ * is taken. Default is the legacy 1000 us; the accepted range is 100..20000 us.
  * Stored in its own NVS key so a sensor check can tune it independently of the
  * calibration curve. */
 #define SETTINGS_BEMF_WINDOW_DEFAULT_US 1000U

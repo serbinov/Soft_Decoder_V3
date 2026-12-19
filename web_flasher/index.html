@@ -102,11 +102,11 @@
       <button class="big ghost" id="btn_build">Собрать прошивку (build_firmware.bat)</button>
       <p class="hint">Собирает BIN из исходников и публикует <code>release\flash_download_tool\</code> и единый образ <code>release\ADDITIPUS_AURA-X_vX.bin</code>. Этот же образ загружается через веб-интерфейс декодера. Нужен ESP-IDF.</p>
       <button class="big ghost" id="btn_pack">Создать звуковой контейнер</button>
-      <p class="hint">Собирает <code>release\ADDITIPUS_sounds.asp</code> из папки <code>SOUND\</code> для загрузки на странице «Загрузка звуков» декодера (до 400 звуков, IMA ADPCM ~4×, реальные имена). Нужен Python 3.</p>
+      <p class="hint">Собирает <code>release\ADDITIPUS_sounds.asp</code> из папки <code>SOUND\</code> для загрузки на странице «Загрузка звуков» декодера (до 560 звуков, IMA ADPCM ~4×, реальные имена). Нужен Python 3.</p>
       <button class="big" id="btn_flash">Прошить</button>
       <p class="hint">Полная прошивка по USB (загрузчик + разделы + приложение). Настройки/NVS сохраняются.</p>
       <button class="big" id="btn_flash_snd">Прошить + полный пакет звуков</button>
-      <p class="hint">Собирает полный <code>release\ADDITIPUS_sounds.asp</code> из <code>SOUND\</code> (до 400 звуков, IMA ADPCM), прошивает декодер и передаёт пакет по USB/COM кадрами по 32 КБ (<code>PACK-DATA</code>) — без Wi-Fi и без отдельной заливки каждого звука. Текущие звуки на устройстве заменяются.</p>
+      <p class="hint">Собирает полный <code>release\ADDITIPUS_sounds.asp</code> из <code>SOUND\</code> (до 560 звуков, IMA ADPCM), прошивает декодер и передаёт пакет по USB/COM кадрами по 32 КБ (<code>PACK-DATA</code>) — без Wi-Fi и без отдельной заливки каждого звука. Текущие звуки на устройстве заменяются.</p>
       <button class="big" id="btn_flash_scheme">Прошить + звуки схемы</button>
       <p class="hint">Собирает <code>release\ADDITIPUS_scheme_sounds.asp</code> только из звуков, на которые ссылается типовой проект «Тепловоз ЧМЭ3» (список <code>firmware\sound_editor\default_scheme_sounds.txt</code>). Лишние звуки из <code>SOUND\</code> не загружаются. Затем прошивка и пакет по USB/COM, без Wi-Fi.</p>
     </section>

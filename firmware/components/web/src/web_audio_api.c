@@ -454,11 +454,12 @@ esp_err_t audio_library_get(httpd_req_t *req)
         closedir(d);
     }
     /* Read sizes with the directory stream closed (a plain fopen/ftell per
-     * file, then sort). */
+     * file, then sort). Resolve through the shared helper so a legacy
+     * upper-case ".WAV" entry is sized correctly on case-sensitive LittleFS. */
     for (size_t i = 0; i < n; ++i) {
         char path[320];
-        snprintf(path, sizeof(path), WEB_AUDIO_DIR "/%s.wav", items[i].name);
-        items[i].size = web_file_size(path);
+        items[i].size = web_lib_resolve_path(items[i].name, path, sizeof(path))
+                            ? web_file_size(path) : 0U;
     }
     storage_access_end();
     qsort(items, n, sizeof(*items), web_name_cmp);
@@ -679,9 +680,4 @@ esp_err_t sound_file_raw_get(httpd_req_t *req)
 void web_audio_preview_stop(void)
 {
     preview_clear();
-}
-
-void web_audio_preview_clear_if(const char *base)
-{
-    (void)preview_clear_if_name(base);
 }

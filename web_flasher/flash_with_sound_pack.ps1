@@ -1,7 +1,7 @@
 # Firmware + full AURA Sound Pack flashing for the web control panel.
 #
 # Everything goes over the USB/COM port; no Wi-Fi, no 20-slot PROV PUT path:
-#   1. builds release\ADDITIPUS_sounds.asp from SOUND\ (up to 400 sounds), or
+#   1. builds release\ADDITIPUS_sounds.asp from SOUND\ (up to 560 sounds), or
 #      with -DefaultScheme only the sounds referenced by the built-in project,
 #   2. flashes the release firmware with esptool (NVS is kept),
 #   3. streams the pack as flow-controlled 32 KB PACK-DATA frames over the same

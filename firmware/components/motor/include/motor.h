@@ -71,12 +71,11 @@ void motor_bemf_unlock(void);
 esp_err_t motor_adc_config_channel(int gpio_num);
 int motor_adc_read_raw(int gpio_num);
 
-/* BEMF calibration: runs the motor without load through a set of speed steps,
+/* BEMF calibration: runs the motor without load through a PWM sweep,
  * measures the back-EMF (as a fraction of the rail voltage) at each step and
  * stores the curve in NVS. Afterwards the PID targets the calibrated curve so
  * the no-load RPM is held even under load. */
 #define MOTOR_BEMF_CAL_MAX_POINTS 16
-#define MOTOR_BEMF_CAL_MIN_POINTS 2
 #define MOTOR_BEMF_CAL_WINDOW_STEPS 7
 
 typedef enum {
@@ -88,14 +87,13 @@ typedef enum {
     MOTOR_BEMF_CAL_FAILED,
 } motor_bemf_cal_state_t;
 
-/* Calibration is a single PWM sweep: 5% steps, 2 s per step, first BEMF level
- * is the closed-loop threshold, speed 1 is 10 points lower (open loop) and
- * 95% is full speed. The stored curve is linear between those two anchors. */
+/* Calibration is a single PWM sweep from the CV2 crawl duty (at least 5%)
+ * to 95% in 5% steps, 2 s per step; first valid BEMF is the low anchor
+ * (speed 1) and 95% is the top. The stored curve is a smoothed, monotonic
+ * multi-point curve (up to 16 points), anchored at speeds 1 and 126. */
 typedef enum {
     MOTOR_BEMF_MODE_AUTO = 0,
 } motor_bemf_cal_mode_t;
-/* Profile marker for a curve loaded from NVS/base without a live run. */
-#define MOTOR_BEMF_MODE_STORED 0xFFU
 
 typedef struct {
     bool apply_pid;          /* apply the recommended Kp/Ki/Kd after success */
@@ -124,9 +122,9 @@ typedef enum {
     MOTOR_BEMF_CAL_PHASE_SAVING,
 } motor_bemf_cal_phase_t;
 
-/* Result of the last adaptive run. The suggested PID gains are derived from
- * the measured plant slope and settle time; they are informational unless
- * motor_bemf_cal_config_t.apply_pid was set. */
+/* Result of the last calibration run. The suggested PID gains are derived
+ * from the measured plant slope and settle time; they are informational
+ * unless motor_bemf_cal_config_t.apply_pid was set. */
 typedef struct {
     uint8_t mode;             /* motor_bemf_cal_mode_t */
     uint8_t phase;            /* motor_bemf_cal_phase_t */

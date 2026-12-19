@@ -15,7 +15,7 @@ FreeRTOS, без C++. Полное описание — `firmware/ARCHITECTURE.m
 
 ## Первые действия
 
-1. Прочитайте `firmware/version.txt` (сейчас **0.12**), `firmware/docs/known_issues.md`, `firmware/ARCHITECTURE.md`.
+1. Прочитайте `firmware/version.txt` (сейчас **0.38**), `firmware/docs/known_issues.md`, `firmware/ARCHITECTURE.md`.
 2. Проверьте `git status` и `git diff` — не смешивайте свои правки с чужими.
 3. Не открывайте и не редактируйте `.kilo/worktrees/`, `.kilo/agent-manager.json`, `release/` вручную; не трогайте чужие worktree.
 4. Найдите затронутый компонент и его тесты до изменения кода. Источник истины для версии — только `firmware/version.txt`.
@@ -46,7 +46,7 @@ FreeRTOS, без C++. Полное описание — `firmware/ARCHITECTURE.m
 | `audio` | `src/audio.c`, `src/ima_adpcm.c` | 20 голосов, ресемплинг, I2S 22050 Гц, ADPCM |
 | `sound` | `src/sound.c`, `src/sound_graph*.c`, `include/sound_graph*.h` | Граф, раннер, store, движок, Fx |
 | `auxio` | `src/auxio.c` | 9 выходов, гамма, световые эффекты |
-| `web` | `src/web.c`, `src/web_wifi.c`, `src/web_util.c` | SoftAP, HTTP, REST, OTA, upload, pack, maintenance |
+| `web` | `src/web*.c`, `src/audio_pack.c` | Wi-Fi (AP/клиент), HTTP-маршруты/admission, REST, control/dead-man, F→AUX/логика, аудио/пакет/OTA/upload, журнал |
 | `provision` | `src/provision.c` | UART `PROV`/`PUT`/`PACK`, BEMF/HIL-консоль |
 | `selftest` | `src/selftest.c` | Неразрушающий `SELFTEST`, HIL-актуация |
 | `main` | `main/app_main.c` | Порядок старта, DCC-колбэки, safety 10 мс, persistence |
@@ -54,7 +54,7 @@ FreeRTOS, без C++. Полное описание — `firmware/ARCHITECTURE.m
 
 ## Быстрые команды
 
-Полный host-набор (C + Node/Python; ориентир 0.12 — **1074 теста**, coverage **88,7 %**; фактическое число сверяйте с итоговой строкой):
+Полный host-набор (C + Node/Python + preview-mock; ориентир 0.38 на 2026-12-19 — **1096 C-тестов** в 20 наборах + **174 JS/Python-теста** + preview self-check, coverage **94,9 %**, гейт 93,0 %; фактическое число сверяйте с итоговой строкой):
 
 ```powershell
 & .\firmware\test\run_tests.ps1
@@ -102,11 +102,11 @@ web_flasher\start_flasher.bat
 - BEMF всё ещё требует стендовой валидации на конкретном двигателе; host-тесты не подтверждают обороты и устойчивость.
 - HIL-калибровка BEMF — opt-in (`test/hil/run_hil_web.ps1 -CalibrateBemf`); обычный serial HIL её не покрывает.
 - Журнал/транзакция звукового пакета — best-effort: recovery пытается откатить `PREPARED` или дочистить `COMMITTED`, но это не транзакционная БД.
-- Runtime `sound.c` покрыт слабо (~28,6 %); `provision.c` и `web.c` — следующие цели.
+- Coverage 94,9 % (все 20 C-наборов в gcov, гейт 93,0 %). Слабые места: `web_pack.c` — 81,9 %, `web_wifi.c` — 82,7 %, `provision.c` — 84,4 %, `track_recover.c` — 87,7 %, `web_http.c` — 88,2 %. `sound.c` — 98,5 %, `web_audio_lib.c` — 96,4 %, `web_audio_api.c` — 95,4 %.
 - Целевая сборка и coverage на каждой локальной правке обычно не запускаются; перед релизом это обязательный шаг.
 
 ## Справочники
 
 - [references/architecture.md](references/architecture.md) — платформа, задачи, потоки данных, модель графа, инварианты, карта функций. Читайте перед изменением межмодульного поведения.
 - [references/change-playbooks.md](references/change-playbooks.md) — конкретные рецепты по подсистемам, файлам и тестам. Открывайте перед правкой соответствующего модуля.
-- [references/review-checklist.md](references/review-checklist.md) — приоритетный чек-лист ревью, do-not-regress 0.12, подводные камни сборки и проверка PR.
+- [references/review-checklist.md](references/review-checklist.md) — приоритетный чек-лист ревью, исторические do-not-regress (с 0.12), подводные камни сборки и проверка PR.

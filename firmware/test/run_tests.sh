@@ -158,6 +158,12 @@ if [ -n "${PYTHON_BIN:-}" ]; then
         fi
     done
 fi
+if [ -n "${PYTHON_BIN:-}" ]; then
+    echo "=== test_preview_mock (Python) ==="
+    if ! "$PYTHON_BIN" "$ROOT/../web_preview/test_mock_pack.py"; then
+        failed=$((failed + 1))
+    fi
+fi
 if [ -n "$NODE_BIN" ] && [ -n "${PYTHON_BIN:-}" ]; then
     echo "=== test_pack_integration (Node.js + Python) ==="
     if ! "$NODE_BIN" --test "$ROOT/test/test_pack_integration.js"; then

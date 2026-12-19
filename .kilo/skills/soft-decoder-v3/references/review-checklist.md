@@ -51,9 +51,11 @@
       при потере feedback duty не растёт (hold ≤100 мс → coast/fault).
 - [ ] Cold-start/open-loop fallback не выводит duty на средние значения при
       малой команде; saturation/plausibility не отключены.
-- [ ] Калибровка: preflight (покой, сенсор, полярность) → optimal window →
-      curve; dwell 1000 мс по умолчанию; плохая/частичная кривая по правилам
-      (≥2 точек, конечная доля ≥51/1024), иначе `CURVE`.
+- [ ] Калибровка: контроль покоя (остаточная ЭДС ≤ rail/32) → settle-окно
+      200..20000 мкс на 20% duty → PWM-свип 5..95% шагом 5% (старт от duty CV2) →
+      монотонная кривая до 16 точек + feed-forward duty; плохая/частичная кривая
+      только по правилам (≥2 точек, конечная доля ≥51/1024, рост ≥32/1024), иначе
+      `NO_RISE`/`CURVE`.
 - [ ] Stop/inhibit/e-stop отменяют калибровку; сохранение не воскрешает старую
       кривую после неудачи.
 - [ ] Изменения порогов подкреплены `BEMF-RAW`/`BEMF-COAST` на реальном двигателе.
@@ -79,7 +81,7 @@
 - [ ] Upload/OTA: лимиты (`UPLOAD_MAX` 2 МиБ, OTA ≤8 МиБ/20 файлов), проверка
       путей/WAV, `AURAOTA2`, raw `firmware.bin`.
 - [ ] XSS: имена/логи/проекты экранируются (`esc`, `json_escape`, `textContent`).
-- [ ] Wi-Fi остаётся SoftAP-only; captive DNS не сломан; лимит 64 маршрутов.
+- [ ] Wi-Fi: AP или клиент (STA + опц. резервная AP); captive DNS не сломан; лимит 96 обработчиков, занято 68 маршрутов.
 
 ## 7. Звуковой граф
 
@@ -101,11 +103,12 @@
 - [ ] `idf_build.ps1 -Release` публикует и проверяет release; BIN не
       переименовывались вручную.
 - [ ] `release_artifacts.py verify --release release` проходит.
-- [ ] Затронутые тесты + полный `run_tests.ps1`; Node/Python доступны, иначе
-      прогон неполный. Coverage не выдаётся за аппаратную проверку.
+- [ ] Затронутые тесты + полный `run_tests.ps1` (включая preview-mock self-check);
+      Node/Python доступны, иначе прогон неполный. Coverage не выдаётся за
+      аппаратную проверку.
 - [ ] Diff просмотрен; нет мусора/секретов; коммит только по просьбе.
 
-## Do-not-regress (исправления 0.12)
+## Do-not-regress (исторические исправления с 0.12)
 
 - [ ] 28-step e-stop и mapping (`code 1/0/2..28/29+`).
 - [ ] Broadcast: только reset/e-stop и stop/e-stop скорости.
@@ -117,7 +120,7 @@
 - [ ] Reserved upload names и path sanitization.
 - [ ] Pack journal/backup и recovery.
 - [ ] CSRF Origin/Referer и XSS-экранирование.
-- [ ] Release 0.12 и его manifest/версия не откатываются случайно.
+- [ ] Release-артефакты, manifest и версия не откатываются случайно; актуальная версия — в `firmware/version.txt`.
 
 ## Остаточные и открытые пункты (`known_issues.md`)
 
@@ -125,8 +128,11 @@
   доказывает обороты/устойчивость.
 - HIL-калибровка BEMF — только opt-in в `run_hil_web.ps1 -CalibrateBemf`.
 - Pack journal/recovery — best-effort, не транзакционная БД.
-- `sound.c` runtime coverage низкое (~28,6 %); `provision.c`/`web.c` — следующие.
-- SoftAP-only, один клиент, по умолчанию без пароля; API без аутентификации.
+- Общее покрытие 94,9 % (гейт 93,0 %, все 20 C-наборов). Слабые места:
+  `web_pack.c` — 81,9 %, `web_wifi.c` — 82,7 %, `provision.c` — 84,4 %,
+  `track_recover.c` — 87,7 %, `web_http.c` — 88,2 %.
+- Wi-Fi: точка доступа или клиент (STA + опц. резервная AP), один клиент AP, по
+  умолчанию без пароля; API без аутентификации.
 - `web_log_event()` до `web_init()` теряет часть сообщений.
 - Legacy CV30/114–116, `mode`/`DUCK`, слоты 1..20 хранятся, но не исполняются;
   индексированные CV и RailCom не реализованы.

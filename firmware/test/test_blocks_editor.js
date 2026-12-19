@@ -1168,7 +1168,7 @@ test('27p. Selecting a saved project applies it and moves the active check', asy
   assert.equal(panel.children[1].children[0].getAttribute('aria-pressed'), 'true', 'the active check moved to the saved project');
 });
 
-test('27q. The reference project can be cloned into a separate saved project', async t => {
+test('27q. Cloning the reference makes the copy active even when no scheme was active', async t => {
   const saves = [], applies = [];
   const { api, dom } = createEditorFixture(t, { fetch: async url => {
     if (url.startsWith('/api/sound/graph/state')) return { ok: true, active: false, id: '', revision: 0 };
@@ -1214,8 +1214,9 @@ test('27q. The reference project can be cloned into a separate saved project', a
   assert.equal(saves.length, 1, 'the clone is saved once');
   assert.equal(saves[0].expected, 0, 'the clone is a new project');
   assert.notEqual(saves[0].id, '__reference__');
-  assert.equal(applies.length, 0, 'saving a clone must not change the active scheme');
-  assert.equal(api.stateProbe().activeProjectId, '__reference__');
+  assert.equal(applies.length, 1, 'the clone becomes the active scheme by default');
+  assert.ok(applies[0].includes('id=' + saves[0].id), 'the clone project is applied');
+  assert.equal(api.stateProbe().activeProjectId, saves[0].id, 'the active project moved to the clone');
   assert.equal(api.stateProbe().referenceMode, false);
   assert.equal(api.project().id, saves[0].id);
   assert.equal(api.project().name, 'Мой клон', 'the entered clone name is used');

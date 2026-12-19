@@ -990,6 +990,7 @@ Host tests: `test/run_tests.ps1` green, `test/coverage.ps1` first-party 100 %.
 Новые — сверху.
 
 <!-- AUTO-LOG -->
+- 2026-12-19 (v0.38) — chore: remove temporary inspection script
 - 2026-12-19 (v0.38) — release: v0.38 — readable simulator events with F command, effect name and WAV file
 - 2026-12-19 (v0.37) — release: v0.37 — log the WAV file name for function-triggered sounds
 - 2026-12-19 (v0.36) — release: v0.36 — cloning the reference activates the copy by default

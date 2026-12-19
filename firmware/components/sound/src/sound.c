@@ -291,6 +291,58 @@ bool sound_graph_function_used(uint8_t fn)
     sound_unlock();
     return used;
 }
+
+/* Target WAV files of the transitions this function key triggers. Static
+ * graph lookup: the runner may not have ticked yet when the journal line is
+ * written, so the transition table, not the channel state, is authoritative. */
+static bool sgr_fn_event_matches(const sg_condition_t *c, uint8_t fn, bool on)
+{
+    if (!c->has_fn || c->fn != fn) { return false; }
+    if (on) { return c->type == SG_FN_PRESS || c->type == SG_FN_ON; }
+    return c->type == SG_FN_RELEASE || c->type == SG_FN_OFF;
+}
+size_t sound_graph_function_files(uint8_t fn, bool on, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0U) { return 0U; }
+    out[0] = '\0';
+    if (fn > 28U) { return 0U; }
+    const char *names[8];
+    size_t count = 0;
+    sound_lock();
+    if (s_graph != NULL) {
+        for (unsigned i = 0; i < s_graph->transition_count; ++i) {
+            const sg_transition_t *t = &s_graph->transitions[i];
+            if (!sgr_fn_event_matches(&t->condition, fn, on)) { continue; }
+            const char *name = s_graph->states[t->target_index].file;
+            if (name[0] == '\0') { continue; }
+            bool duplicate = false;
+            for (size_t k = 0; k < count; ++k) {
+                if (strcmp(names[k], name) == 0) { duplicate = true; break; }
+            }
+            if (duplicate || count >= sizeof(names) / sizeof(names[0])) { continue; }
+            names[count++] = name;
+        }
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t n = strlen(names[i]);
+        if (used > 0U) {
+            if (used + 1U >= cap) { break; }
+            out[used++] = ',';
+        }
+        if (used + n >= cap) {
+            size_t room = cap > used + 1U ? cap - used - 1U : 0U;
+            if (room > 0U) { memcpy(out + used, names[i], room); used += room; }
+            out[used] = '\0';
+            break;
+        }
+        memcpy(out + used, names[i], n);
+        used += n;
+        out[used] = '\0';
+    }
+    sound_unlock();
+    return count;
+}
 void sound_graph_fail_closed(void)
 {
     sound_lock(); runtime_reset_locked();

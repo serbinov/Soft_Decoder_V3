@@ -1777,6 +1777,7 @@ bool mock_graph_selected;
 uint32_t mock_graph_primed;
 sound_graph_status_t mock_graph_status;
 bool mock_graph_function_used[29];
+const char *mock_graph_function_file;
 struct sound_graph_prepared { char id[SG_ID_CAP]; uint32_t revision; };
 bool sound_graph_active(void) { return mock_graph_status.active; }
 void sound_graph_status_get(sound_graph_status_t *out) { *out = mock_graph_status; }
@@ -1784,6 +1785,15 @@ void sound_graph_deactivate(void) { mock_graph_status.active = false; }
 bool sound_graph_function_used(uint8_t fn)
 {
     return fn <= 28U && mock_graph_function_used[fn];
+}
+size_t sound_graph_function_files(uint8_t fn, bool on, char *out, size_t cap)
+{
+    (void)fn; (void)on;
+    if (out == NULL || cap == 0U) return 0U;
+    out[0] = '\0';
+    if (mock_graph_function_file == NULL || mock_graph_function_file[0] == '\0') return 0U;
+    snprintf(out, cap, "%s", mock_graph_function_file);
+    return 1U;
 }
 /* Built-in scheme stand-in used by the legacy-reference mapping fallback. */
 static const char mock_default_scheme_json[] =
@@ -1933,6 +1943,7 @@ void mock_web_reset(void)
     mock_graph_selected = false;
     mock_graph_primed = 0; memset(&mock_graph_status, 0, sizeof(mock_graph_status));
     memset(mock_graph_function_used, 0, sizeof(mock_graph_function_used));
+    mock_graph_function_file = NULL;
     mock_motor_applied_speed = 0;
     mock_httpd_reset();
     mock_alloc_fail_at = -1;

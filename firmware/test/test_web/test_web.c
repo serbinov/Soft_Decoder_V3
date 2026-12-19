@@ -961,6 +961,13 @@ static void test_journal_sound_label_tracks_scheme_usage(void)
     web_apply_function(3, false);
     TEST_ASSERT_EQUAL_UINT32(2, s_evlog_seq);
     TEST_ASSERT_NOT_NULL(strstr(s_evlog[1].text, "звук: схема"));
+
+    /* A function that triggers a sound state reports the WAV file instead. */
+    mock_graph_function_file = "whistle_start.wav";
+    web_apply_function(3, true);
+    TEST_ASSERT_EQUAL_UINT32(3, s_evlog_seq);
+    TEST_ASSERT_NOT_NULL(strstr(s_evlog[2].text, "звук: whistle_start.wav"));
+    mock_graph_function_file = NULL;
 }
 
 static void set_one_binding(uint8_t fn, uint8_t type, uint8_t id, uint8_t dir, uint8_t state)

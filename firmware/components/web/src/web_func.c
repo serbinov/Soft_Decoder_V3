@@ -622,12 +622,21 @@ void web_apply_function(uint8_t fn, bool state)
         const char *spd_text = canonical
             ? (s_motion_speed != 0U ? "движ." : "стоп")
             : web_spd_name(m->speed);
-        /* "схема" means the active scheme really reacts to this F key; an
+        /* With a scheme active report the WAV file(s) this F triggers; an
          * AUX-only function (or F0 lights) must not look as if it plays a
-         * sound just because a graph owns sound routing. */
-        const char *sound_text = scheme_on
-            ? (sound_graph_function_used(fn) ? "схема" : "—")
-            : (sounds_used ? sounds : "—");
+         * sound just because a graph owns sound routing. "схема" remains the
+         * fallback when the scheme reacts to the key but the event direction
+         * has no sound state (e.g. a silent control transition). */
+        char sound_name[64];
+        const char *sound_text;
+        if (!scheme_on) {
+            sound_text = sounds_used ? sounds : "—";
+        } else if (sound_graph_function_files(fn, state, sound_name, sizeof(sound_name)) > 0U &&
+                   sound_name[0] != '\0') {
+            sound_text = sound_name;
+        } else {
+            sound_text = sound_graph_function_used(fn) ? "схема" : "—";
+        }
         web_log_event(tag, "%s | AUX: %s | звук: %s | напр: %s | скор: %s",
                       state ? "ВКЛ" : "ВЫКЛ", aux, sound_text,
                       dir_text, spd_text);

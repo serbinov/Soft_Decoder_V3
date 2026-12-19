@@ -43,6 +43,12 @@ bool sound_graph_active(void);
  * the prime mover or gates a transition (fn_press/release/on/off). Used by the
  * journal so an AUX-only F is not reported as using the sound scheme. */
 bool sound_graph_function_used(uint8_t fn);
+/* WAV file(s) the active scheme starts for this function-key event. on=true
+ * selects fn_press/fn_on transitions, on=false selects fn_release/fn_off.
+ * Unique file names are written comma-separated into out. Returns the number
+ * of unique files found (0 when the scheme does not play a file for the
+ * event, e.g. for a pure AUX function). */
+size_t sound_graph_function_files(uint8_t fn, bool on, char *out, size_t cap);
 /* Invalid persisted graph retains routing ownership without playing anything. */
 void sound_graph_fail_closed(void);
 typedef struct sound_graph_prepared sound_graph_prepared_t;

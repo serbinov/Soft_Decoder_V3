@@ -579,8 +579,15 @@ static void test_graph_function_used_checks_engine_and_conditions(void)
     TEST_ASSERT_TRUE(sound_graph_function_used(5));   /* fn_press transition */
     TEST_ASSERT_FALSE(sound_graph_function_used(3));  /* AUX-only function */
     TEST_ASSERT_FALSE(sound_graph_function_used(29)); /* out of range */
+    char files[96];
+    TEST_ASSERT_EQUAL_UINT32(1, sound_graph_function_files(5, true, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_STRING("play.wav", files);
+    TEST_ASSERT_EQUAL_UINT32(0, sound_graph_function_files(5, false, files, sizeof(files)));
+    TEST_ASSERT_EQUAL_STRING("", files);
+    TEST_ASSERT_EQUAL_UINT32(0, sound_graph_function_files(3, true, files, sizeof(files)));
     sound_graph_deactivate();
     TEST_ASSERT_FALSE(sound_graph_function_used(1));
+    TEST_ASSERT_EQUAL_UINT32(0, sound_graph_function_files(5, true, files, sizeof(files)));
 }
 static void test_state_enter_fires_once_after_entry(void)
 {

@@ -18,7 +18,7 @@
 
 #define WEB_EVLOG_MAX      40
 #define WEB_EVLOG_TAG_MAX  24
-#define WEB_EVLOG_TEXT_MAX 96
+#define WEB_EVLOG_TEXT_MAX 128
 
 static const char *TAG_LOG = "web";
 

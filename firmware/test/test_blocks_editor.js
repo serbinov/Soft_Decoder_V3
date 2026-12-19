@@ -1618,6 +1618,24 @@ test('28d. Reopening the simulator remembers the last panel position', async t =
   api.closeSimulator();
 });
 
+test('28e. Simulator events name the F command, effect label and WAV file', async t => {
+  const { api } = createEditorFixture(t);
+  await api.openSimulator();
+  const sim = api.sim();
+  api.simPress(2, true);
+  api.simTick();
+  const on = sim.log.map(x => x.text);
+  assert.ok(on.some(x => x.includes('F2 ВКЛ') && x.includes('Тифон (низкий)') && x.includes('horn_low_start.wav')),
+    'the F press event names the function, readable effect label and file');
+  assert.ok(!on.some(x => /horn_cue-h_start|whistle_cue/.test(x)), 'internal effect ids are not shown');
+  api.simPress(2, false);
+  api.simTick();
+  const off = sim.log.map(x => x.text);
+  assert.ok(off.some(x => x.includes('F2 ВЫКЛ') && x.includes('Тифон (низкий)') && x.includes('horn_low_stop.wav')),
+    'the F release event names the function and stop file');
+  api.closeSimulator();
+});
+
 test('29. Default scheme sound manifest matches the compiled default project', t => {
   const { api } = createEditorFixture(t);
   const expected = api.compile().files.slice().sort();

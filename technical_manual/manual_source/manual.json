@@ -1,0 +1,290 @@
+{
+  "product": "ADDITIPUS AURA-X",
+  "product_short": "AURA-X",
+  "firmware": "0.39",
+  "hardware": "V1 / 09.26",
+  "hardware_short": "V1",
+  "revision": "1.2",
+  "document_date": "25.12.2026",
+  "month_year": "Декабрь 2026",
+  "title": "ADDITIPUS AURA-X. Руководство пользователя",
+  "subject": "Устройство и распиновка, веб-интерфейс, конструктор звуковых схем, CV и обслуживание",
+  "category": "Руководство пользователя",
+  "keywords": "AURA-X, DCC, декодер, веб-интерфейс, руководство пользователя",
+  "cover_subtitle": "Устройство и распиновка · веб-интерфейс · конструктор звуковых схем · CV",
+  "cover_description": "Практическое руководство по установке, настройке и повседневной\nэксплуатации декодера: описание платы и разъёма, первое подключение\nк Wi-Fi, конструктор звуковых схем и обслуживание.",
+  "assets_dir": "assets",
+  "front": "content/00_about.md",
+  "sources": [
+    {
+      "file": "content/c01.md",
+      "heading": "# 1. Знакомство с AURA-X"
+    },
+    {
+      "file": "content/c01_s01.md",
+      "heading": "## 1.1. Что умеет декодер"
+    },
+    {
+      "file": "content/c01_s02.md",
+      "heading": "## 1.2. Как устроено управление"
+    },
+    {
+      "file": "content/c01_s03.md",
+      "heading": "## 1.3. Краткая таблица характеристик"
+    },
+    {
+      "file": "content/c01_s04.md",
+      "heading": "## 1.4. Аппаратная основа и внешний вид"
+    },
+    {
+      "file": "content/c02.md",
+      "heading": "# 2. Установка и первое включение"
+    },
+    {
+      "file": "content/c02_s01.md",
+      "heading": "## 2.1. Меры предосторожности"
+    },
+    {
+      "file": "content/c02_s02.md",
+      "heading": "## 2.2. Разъём PluX22 и подключение"
+    },
+    {
+      "file": "content/c02_s03.md",
+      "heading": "## 2.3. Подключение динамика, света и антенны"
+    },
+    {
+      "file": "content/c02_s04.md",
+      "heading": "## 2.4. Первое включение и подключение к Wi-Fi"
+    },
+    {
+      "file": "content/c02_s05.md",
+      "heading": "## 2.5. Первичная настройка"
+    },
+    {
+      "file": "content/c03.md",
+      "heading": "# 3. Веб-интерфейс: общий обзор"
+    },
+    {
+      "file": "content/c03_s01.md",
+      "heading": "## 3.1. Шапка страницы и вкладки"
+    },
+    {
+      "file": "content/c03_s02.md",
+      "heading": "## 3.2. Меню настроек"
+    },
+    {
+      "file": "content/c03_s03.md",
+      "heading": "## 3.3. Состояние подключения"
+    },
+    {
+      "file": "content/c03_s04.md",
+      "heading": "## 3.4. Советы по работе с браузером"
+    },
+    {
+      "file": "content/c04.md",
+      "heading": "# 4. Управление локомотивом"
+    },
+    {
+      "file": "content/c04_s01.md",
+      "heading": "## 4.1. Источник управления"
+    },
+    {
+      "file": "content/c04_s02.md",
+      "heading": "## 4.2. Скорость, направление и остановка"
+    },
+    {
+      "file": "content/c04_s03.md",
+      "heading": "## 4.3. Функции F0–F28"
+    },
+    {
+      "file": "content/c04_s04.md",
+      "heading": "## 4.4. Телеметрия двигателя"
+    },
+    {
+      "file": "content/c04_s05.md",
+      "heading": "## 4.5. Защита dead-man"
+    },
+    {
+      "file": "content/c05.md",
+      "heading": "# 5. Настройки декодера"
+    },
+    {
+      "file": "content/c05_s01.md",
+      "heading": "## 5.1. Устройство"
+    },
+    {
+      "file": "content/c05_s02.md",
+      "heading": "## 5.2. Режим управления"
+    },
+    {
+      "file": "content/c05_s03.md",
+      "heading": "## 5.3. Калибровка BEMF"
+    },
+    {
+      "file": "content/c05_s04.md",
+      "heading": "## 5.4. CV"
+    },
+    {
+      "file": "content/c05_s05.md",
+      "heading": "## 5.5. Wi-Fi"
+    },
+    {
+      "file": "content/c05_s06.md",
+      "heading": "## 5.6. Обновление прошивки"
+    },
+    {
+      "file": "content/c05_s07.md",
+      "heading": "## 5.7. Базовые настройки"
+    },
+    {
+      "file": "content/c05_s08.md",
+      "heading": "## 5.8. Журнал"
+    },
+    {
+      "file": "content/c06.md",
+      "heading": "# 6. Звуки и звуковые пакеты"
+    },
+    {
+      "file": "content/c06_s01.md",
+      "heading": "## 6.1. Библиотека звуков"
+    },
+    {
+      "file": "content/c06_s02.md",
+      "heading": "## 6.2. Загрузка WAV"
+    },
+    {
+      "file": "content/c06_s03.md",
+      "heading": "## 6.3. Импорт и экспорт ASP"
+    },
+    {
+      "file": "content/c06_s04.md",
+      "heading": "## 6.4. Резервная копия и перенос"
+    },
+    {
+      "file": "content/c07.md",
+      "heading": "# 7. Конструктор звуковых схем"
+    },
+    {
+      "file": "content/c07_s01.md",
+      "heading": "## 7.1. Что такое конструктор"
+    },
+    {
+      "file": "content/c07_s02.md",
+      "heading": "## 7.2. Открытие и структура окна"
+    },
+    {
+      "file": "content/c07_s03.md",
+      "heading": "## 7.3. Проекты: новый, сохранить, клонировать, удалить"
+    },
+    {
+      "file": "content/c07_s04.md",
+      "heading": "## 7.4. Первый проект: звук по F-клавише"
+    },
+    {
+      "file": "content/c07_s05.md",
+      "heading": "## 7.5. Режим «Миксы»"
+    },
+    {
+      "file": "content/c07_s06.md",
+      "heading": "## 7.6. Режим «Звуковые схемы»"
+    },
+    {
+      "file": "content/c07_s07.md",
+      "heading": "## 7.7. Справочник блоков"
+    },
+    {
+      "file": "content/c07_s08.md",
+      "heading": "## 7.8. Симулятор"
+    },
+    {
+      "file": "content/c07_s09.md",
+      "heading": "## 7.9. Проверка, сохранение и применение"
+    },
+    {
+      "file": "content/c07_s10.md",
+      "heading": "## 7.10. Ограничения и полезные советы"
+    },
+    {
+      "file": "content/c08.md",
+      "heading": "# 8. Справочник CV"
+    },
+    {
+      "file": "content/c08_s01.md",
+      "heading": "## 8.1. Основные CV"
+    },
+    {
+      "file": "content/c08_s02.md",
+      "heading": "## 8.2. Биты CV29"
+    },
+    {
+      "file": "content/c08_s03.md",
+      "heading": "## 8.3. Хранимые и нереализованные CV"
+    },
+    {
+      "file": "content/c08_s04.md",
+      "heading": "## 8.4. Как записать CV"
+    },
+    {
+      "file": "content/c09.md",
+      "heading": "# 9. Типовые сценарии"
+    },
+    {
+      "file": "content/c09_s01.md",
+      "heading": "## 9.1. Настройка нового локомотива"
+    },
+    {
+      "file": "content/c09_s02.md",
+      "heading": "## 9.2. Свет по F-клавише"
+    },
+    {
+      "file": "content/c09_s03.md",
+      "heading": "## 9.3. Условие по скорости (логика)"
+    },
+    {
+      "file": "content/c09_s04.md",
+      "heading": "## 9.4. Резервная копия и перенос"
+    },
+    {
+      "file": "content/c10.md",
+      "heading": "# 10. Диагностика и частые проблемы"
+    },
+    {
+      "file": "content/c10_s01.md",
+      "heading": "## 10.1. Подключение и веб-интерфейс"
+    },
+    {
+      "file": "content/c10_s02.md",
+      "heading": "## 10.2. Управление и двигатель"
+    },
+    {
+      "file": "content/c10_s03.md",
+      "heading": "## 10.3. Звук и конструктор"
+    },
+    {
+      "file": "content/c10_s04.md",
+      "heading": "## 10.4. Что сообщить в поддержку"
+    },
+    {
+      "file": "content/c11.md",
+      "heading": "# 11. Приложения"
+    },
+    {
+      "file": "content/c11_s01.md",
+      "heading": "## 11.1. Глоссарий"
+    },
+    {
+      "file": "content/c11_s02.md",
+      "heading": "## 11.2. F-клавиши встроенного проекта"
+    },
+    {
+      "file": "content/c11_s03.md",
+      "heading": "## 11.3. История изменений документа"
+    }
+  ],
+  "tokens": {
+    "fw": "firmware",
+    "hw": "hardware",
+    "hw_short": "hardware_short"
+  },
+  "publisher": "ADDITIPUS"
+}

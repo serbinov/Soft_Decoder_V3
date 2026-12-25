@@ -997,6 +997,7 @@ Host tests: `test/run_tests.ps1` green, `test/coverage.ps1` first-party 100 %.
 Новые — сверху.
 
 <!-- AUTO-LOG -->
+- 2026-12-25 (v0.39) — docs: add user manual sources and editions for v0.38 and v0.39
 - 2026-12-25 (v0.39) — release: v0.39 тАФ fix 65 audit findings in motion, CV, sound, Wi-Fi and web UI
 - 2026-12-19 (v0.38) — docs: add CV reference (cv_list.md)
 - 2026-12-19 (v0.38) — fix: close audit findings, raise host coverage to 94.9% and rebuild v0.38

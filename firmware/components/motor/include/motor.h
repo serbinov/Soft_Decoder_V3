@@ -13,9 +13,8 @@ esp_err_t motor_init(void);
  * drive the motor; calling this at the start of app_main prevents that. */
 void motor_boot_safe(void);
 esp_err_t motor_set_speed(uint8_t speed128, bool forward);
-void motor_stop(void);
 /* Fail-safe stop: drive the bridge off immediately from any task, even if the
- * motor task is stuck. Use for resets / emergency stops instead of motor_stop()
+ * motor task is stuck. Use for resets / emergency stops instead of motor_set_speed(0)
  * when the stop must not depend on the motor task running. */
 void motor_emergency_stop(void);
 /* Persistent startup/maintenance gate. Boot defaults to inhibited. Setting
@@ -27,6 +26,9 @@ typedef enum {
     MOTOR_INHIBIT_CONTROL = 1U,
     MOTOR_INHIBIT_SAFETY = 2U,
     MOTOR_INHIBIT_DCC_TIMEOUT = 4U,
+    /* Emergency stop from the web page. Held until the active throttle is set
+     * to zero; kept in RAM only, so a power cycle clears it. */
+    MOTOR_INHIBIT_ESTOP = 8U,
 } motor_inhibit_reason_t;
 /* Independent owners cannot clear another owner's inhibit. */
 esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited);
@@ -39,10 +41,12 @@ esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited
 esp_err_t motor_test_duty(uint16_t duty, bool forward, uint32_t duration_ms);
 bool motor_test_info(uint16_t *out_duty, bool *out_forward, uint32_t *out_left_ms);
 
-/* True while any inhibit owner (CONTROL, SAFETY, DCC_TIMEOUT) is active.
+/* True while any inhibit owner (CONTROL, SAFETY, DCC_TIMEOUT, ESTOP) is active.
  * BEMF feedback is advisory: losing it disables the correction but never sets
  * an inhibit and never coasts a moving motor. */
 bool motor_is_inhibited(void);
+/* True while MOTOR_INHIBIT_ESTOP is held. */
+bool motor_estop_latched(void);
 /* Timestamp (us) of the last completed motor tick (0 before the first tick). */
 int64_t motor_last_tick_us(void);
 void motor_get_status(uint8_t *out_speed128, bool *out_forward);

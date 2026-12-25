@@ -51,6 +51,7 @@ static bool pack_files_identical(const char *left, const char *right)
         size_t nb = fread(bb, 1, sizeof(bb), b);
         if (na != nb || (na != 0U && memcmp(ba, bb, na) != 0)) same = false;
         if (!same || na == 0U) break;
+        web_transfer_wdt_feed(na);
     }
     if (a != NULL) fclose(a);
     if (b != NULL) fclose(b);
@@ -94,14 +95,14 @@ static esp_err_t pack_collect_old(pack_tx_t *tx)
         struct dirent *ent = readdir(d);
         if (ent == NULL) break;
         size_t name_len = strlen(ent->d_name);
-        if (!web_name_is_wav(ent->d_name) || name_len >= WEB_LIB_NAME_MAX) continue;
+        if (!web_name_is_wav(ent->d_name) || name_len >= PACK_JOURNAL_FILE_MAX) continue;
         if (tx->old_count >= PACK_JOURNAL_MAX_NAMES) {
             closedir(d);
             return ESP_ERR_INVALID_SIZE;
         }
         if (tx->old_count == cap) {
             size_t next = cap ? cap * 2U : 32U;
-            char (*grown)[WEB_LIB_NAME_MAX] =
+            char (*grown)[PACK_JOURNAL_FILE_MAX] =
                 realloc(tx->old_names, next * sizeof(*grown));
             if (grown == NULL) {
                 closedir(d);
@@ -115,6 +116,57 @@ static esp_err_t pack_collect_old(pack_tx_t *tx)
     }
     closedir(d);
     return ESP_OK;
+}
+
+/* Set when an import left its journal or backup for the boot recovery. Another
+ * import before the reboot would overwrite that journal, and the next boot would
+ * then restore the old library over the new one. */
+static bool s_pack_reboot_required;
+
+/* Copy a live sidecar into the backup directory; `empty` stands in for a file
+ * that does not exist (NULL: nothing to save). */
+static esp_err_t pack_backup_sidecar(const pack_tx_t *tx, const char *live,
+                                     const char *name, const char *empty)
+{
+    FILE *in = fopen(live, "rb");
+    if (in == NULL) {
+        if (errno != ENOENT) return ESP_FAIL;
+        if (empty == NULL) return ESP_OK;
+    }
+    FILE *out = fopen(PACK_MANIFEST_TMP, "wb");
+    bool ok = out != NULL;
+    if (in == NULL) {
+        if (ok) ok = fputs(empty, out) >= 0;
+    } else {
+        char chunk[256];
+        size_t n;
+        while (ok && (n = fread(chunk, 1, sizeof(chunk), in)) > 0U) {
+            ok = fwrite(chunk, 1, n, out) == n;
+        }
+        if (ferror(in)) ok = false;
+        fclose(in);
+    }
+    if (out != NULL) {
+        if (fflush(out) != 0) ok = false;
+        if (fsync(fileno(out)) != 0) ok = false;
+        if (fclose(out) != 0) ok = false;
+    }
+    char path[224];
+    snprintf(path, sizeof(path), "%s/%s", tx->backup_dir, name);
+    /* Publish by rename: a torn copy must never replace the live manifest. */
+    if (ok && rename(PACK_MANIFEST_TMP, path) != 0) ok = false;
+    if (!ok) (void)remove(PACK_MANIFEST_TMP);
+    return ok ? ESP_OK : ESP_FAIL;
+}
+
+/* The volume and metadata steps rewrite the live volumes and track manifest (and
+ * NVS) while the journal is still PREPARED, and a rollback has nothing else to
+ * restore the old volumes, tracks and bindings from. */
+static esp_err_t pack_backup_sidecars(const pack_tx_t *tx)
+{
+    esp_err_t err = pack_backup_sidecar(tx, PACK_MANIFEST_PATH, PACK_MANIFEST_NAME, NULL);
+    if (err != ESP_OK) return err;
+    return pack_backup_sidecar(tx, AUDIO_VOL_FILE, PACK_VOLUMES_NAME, "AURAVOL1\n");
 }
 
 /* Undo a partially applied pack: remove new canonical files, remove staged
@@ -146,9 +198,19 @@ static void pack_tx_rollback(pack_tx_t *tx)
             } else {
                 tx->old_moved[i] = false;
             }
+            web_transfer_wdt_feed(1);
         }
     }
     bool clean = true;
+    if (tx->backup_dir[0]) {
+        /* This path runs only before the volume and metadata steps, so the live
+         * sidecars are still the originals and the copies are not needed. */
+        char copy[224];
+        snprintf(copy, sizeof(copy), "%s/" PACK_MANIFEST_NAME, tx->backup_dir);
+        (void)remove(copy);
+        snprintf(copy, sizeof(copy), "%s/" PACK_VOLUMES_NAME, tx->backup_dir);
+        (void)remove(copy);
+    }
     if (tx->backup_dir[0] && WEB_RMDIR(tx->backup_dir) != 0 && errno != ENOENT) {
         ESP_LOGW(TAG_PACK, "PACK: backup dir retained: %s", tx->backup_dir);
         clean = false;
@@ -157,6 +219,7 @@ static void pack_tx_rollback(pack_tx_t *tx)
         if (remove(tx->journal) != 0 && errno != ENOENT) clean = false;
     }
     if (!clean) {
+        s_pack_reboot_required = true;
         ESP_LOGW(TAG_PACK, "PACK: recovery journal retained: %s", tx->journal);
     }
 }
@@ -314,6 +377,11 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
     int errstatus = 500;
     if (!storage_is_mounted())
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "storage unavailable");
+    if (s_pack_reboot_required) {
+        httpd_resp_set_status(req, "409 Conflict");
+        return send_json(req, "{\"ok\":false,\"error\":\"previous import is not finished: "
+                              "reboot the decoder, then import again\"}");
+    }
     if (req->content_len < AUDIO_PACK_HDR_LEN || req->content_len > AUDIO_PACK_MAX_BYTES)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid size");
     /* A pack can be far larger than a single WAV, so give the transfer more
@@ -357,6 +425,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         if (ota_stream_read(st, eh, sizeof(eh)) != (int)sizeof(eh)) { errmsg = "truncated index"; goto fail; }
         index_end += AUDIO_PACK_ENTRY_HDR_LEN;
         uint8_t nlen = 0;
+        if (eh[0] > AUDIO_PACK_NAME_MAX) { errmsg = "sound name too long (59 bytes max)"; goto fail; }
         if (!audio_pack_entry_head(eh, req->content_len, &idx[i], &nlen)) { errmsg = "bad entry"; goto fail; }
         uint8_t nm[AUDIO_PACK_NAME_MAX + 1];
         if (ota_stream_read(st, nm, nlen) != (int)nlen) { errmsg = "truncated name"; goto fail; }
@@ -367,7 +436,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         } else {
             wav_count++;
         }
-        char base[WEB_LIB_NAME_MAX];
+        char base[AUDIO_PACK_NAME_MAX + 1];
         if (!web_lib_base_name(idx[i].name, base, sizeof(base))) { errmsg = "bad name"; goto fail; }
         for (uint32_t j = 0; j < i; ++j) {
             if (strcasecmp(idx[j].name, base) == 0) { errmsg = "duplicate sound name"; goto fail; }
@@ -458,6 +527,12 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
                 errstatus = 400;
                 goto fail_tx;
             }
+            /* The scheme is saved after the library is committed: refuse now. */
+            if (sg_store_has_room(scheme_graph->id) == ESP_ERR_INVALID_SIZE) {
+                errmsg = "too many saved projects; delete one first";
+                errstatus = 409;
+                goto fail_tx;
+            }
             continue;
         }
         char rel[128];
@@ -506,6 +581,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         const char *except_id = scheme_graph != NULL ? scheme_graph->id : NULL;
         for (size_t i = 0; i < ptx->old_count; ++i) {
             bool referenced = false;
+            web_transfer_wdt_feed(1);
             if (sg_store_file_referenced_except(except_id, ptx->old_names[i], &referenced) != ESP_OK) {
                 errmsg = "graph reference check failed";
                 goto fail_tx;
@@ -536,9 +612,10 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
             char old_path[192];
             snprintf(old_path, sizeof(old_path), WEB_AUDIO_DIR "/%s.wav", idx[i].name);
             if (access(old_path, F_OK) == 0) continue;
-            char file_name[WEB_LIB_NAME_MAX];
+            char file_name[PACK_JOURNAL_FILE_MAX];
             snprintf(file_name, sizeof(file_name), "%s.wav", idx[i].name);
             bool referenced = false;
+            web_transfer_wdt_feed(1);
             if (sg_store_file_referenced_except(except_id, file_name, &referenced) != ESP_OK) {
                 errmsg = "graph reference check failed";
                 goto fail_tx;
@@ -573,6 +650,10 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         errmsg = "backup directory failed";
         goto fail_tx;
     }
+    if (pack_backup_sidecars(ptx) != ESP_OK) {
+        errmsg = "manifest backup failed";
+        goto fail_tx;
+    }
     /* Move the old library aside. Nothing is deleted yet. */
     if (ptx->old_count != 0U) {
         char old_path[192], backup_path[224];
@@ -585,6 +666,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
                 goto fail_tx;
             }
             ptx->old_moved[i] = true;
+            web_transfer_wdt_feed(1);
         }
     }
 
@@ -597,6 +679,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         }
         ptx->files[i].staged[0] = '\0';
         ptx->files[i].published = true;
+        web_transfer_wdt_feed(1);
     }
 
     if (web_transfer_expired()) {
@@ -646,7 +729,9 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         }
     }
 
+    web_transfer_wdt_feed(1);
     esp_err_t meta_err = pack_reconcile_metadata();
+    web_transfer_wdt_feed(1);
     bool recovery_pending = false;
     if (meta_err != ESP_OK) {
         /* NVS tracks/manifest are not confirmed. Keep the new files, backup
@@ -670,6 +755,7 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
         goto fail_tx;
     } else if (!pack_tx_commit_cleanup(ptx)) {
         recovery_pending = true;
+        s_pack_reboot_required = true;
     }
     pack_tx_free(ptx);
     ptx = NULL;
@@ -759,7 +845,8 @@ esp_err_t audio_pack_upload_post(httpd_req_t *req)
 fail_tx:
     free(scheme_json);
     free(scheme_graph);
-    if (!keep_recovery) pack_tx_rollback(ptx);
+    if (keep_recovery) s_pack_reboot_required = true;
+    else pack_tx_rollback(ptx);
     pack_tx_free(ptx);
     free(idx);
     free(st);

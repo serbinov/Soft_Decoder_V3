@@ -37,10 +37,15 @@ function Find-SoundDir {
 
 # Returns @{ exe = <path>; pre = @(<args before the script>) } or $null.
 function Find-Python {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return @{ exe = $cmd.Source; pre = @() } }
-    $py = Get-Command py -ErrorAction SilentlyContinue
-    if ($py) { return @{ exe = $py.Source; pre = @("-3") } }
+    # Run it once: without Python, Windows still has a "python" stub that only
+    # opens the Microsoft Store.
+    foreach ($c in @(@{ name = "python"; pre = @() }, @{ name = "py"; pre = @("-3") })) {
+        $cmd = Get-Command $c.name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { continue }
+        $pre = $c.pre
+        try { $major = & $cmd.Source @pre -c "import sys; print(sys.version_info[0])" 2>$null } catch { $major = "" }
+        if ("$major".Trim() -eq "3") { return @{ exe = $cmd.Source; pre = $pre } }
+    }
     $toolsPath = if ($env:IDF_TOOLS_PATH) { $env:IDF_TOOLS_PATH } else { Join-Path $env:USERPROFILE ".espressif" }
     $envDir = Get-ChildItem -Path (Join-Path $toolsPath "python_env") -Directory -Filter "idf*_env" -ErrorAction SilentlyContinue |
               Sort-Object Name | Select-Object -Last 1
@@ -84,7 +89,7 @@ $python = Find-Python
 if (-not $python) {
     Write-Err "Python 3 не найден (нужен только для создания контейнера)."
     Write-Host "        Установите Python 3 или запустите из окружения ESP-IDF."
-    exit 1
+    exit 4   # distinct code: callers may fall back to the published pack
 }
 
 if (-not $Output) { $Output = Join-Path $repo "release\ADDITIPUS_sounds.asp" }
@@ -110,6 +115,15 @@ if ($size -gt $maxBytes) {
     Write-Err ("Контейнер превышает лимит 15 МиБ: {0:N0} Б (максимум {1:N0} Б)." -f $size, $maxBytes)
     Remove-Item -LiteralPath $Output -Force -ErrorAction SilentlyContinue
     exit 1
+}
+# Keep release\manifest.json in step with a pack rebuilt in release\: flashing
+# checks every published file and would refuse to start otherwise.
+$releaseDir = [IO.Path]::GetFullPath((Join-Path $repo "release"))
+if ([IO.Path]::GetFullPath((Split-Path $Output -Parent)) -ieq $releaseDir -and
+    (Test-Path -LiteralPath (Join-Path $releaseDir "manifest.json") -PathType Leaf)) {
+    $toolArgs = @($python.pre) + @((Join-Path $repo "firmware\tools\release_artifacts.py"), "refresh-packs", "--release", $releaseDir)
+    & $python.exe @toolArgs
+    if ($LASTEXITCODE -ne 0) { Write-Err "Не удалось обновить release\manifest.json (код $LASTEXITCODE)."; exit 1 }
 }
 $rel = $Output
 if ($Output.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) {

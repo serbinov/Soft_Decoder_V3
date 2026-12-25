@@ -12,7 +12,7 @@
 #define SETTINGS_SSID_MAX   33
 #define SETTINGS_PASS_MAX   65
 #define SETTINGS_IP_MAX     16
-#define SETTINGS_NAME_MAX   33
+#define SETTINGS_NAME_MAX   65 /* 32 two-byte UTF-8 letters */
 #define SETTINGS_MAX_TRACKS 20
 #define SETTINGS_TRACK_FILE_MAX 128
 #define SETTINGS_TRACK_LABEL_MAX 64
@@ -81,7 +81,6 @@ typedef struct {
     /* Optional upstream network: when enabled and ssid is set the board also
      * joins this AP (APSTA), so the web UI stays reachable from both sides. */
     uint8_t sta_enabled;
-    uint8_t sta_fallback;       /* AP fallback if the client cannot connect */
     char sta_ssid[SETTINGS_SSID_MAX];
     char sta_password[SETTINGS_PASS_MAX];
     uint8_t master_volume;

@@ -320,8 +320,15 @@ static void test_storage_free_bytes(void)
     TEST_ASSERT_EQUAL(ESP_OK, storage_get_free_bytes(&freeb));
     TEST_ASSERT_EQUAL_UINT64(0, freeb);
 
+    /* Capacity does not depend on what is stored. */
+    uint64_t totalb = 0;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, storage_get_total_bytes(NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, storage_get_total_bytes(&totalb));
+    TEST_ASSERT_EQUAL_UINT64(mock_lfs_total, totalb);
+
     mock_lfs_info_err = ESP_FAIL;
     TEST_ASSERT_EQUAL(ESP_FAIL, storage_get_free_bytes(&freeb));
+    TEST_ASSERT_EQUAL(ESP_FAIL, storage_get_total_bytes(&totalb));
 }
 
 static void test_format_requires_drained_maintenance(void)

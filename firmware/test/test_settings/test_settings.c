@@ -267,6 +267,18 @@ static void test_cv_decoder_lock(void)
     TEST_ASSERT_EQUAL_UINT8(42, v);
 }
 
+/* 0 and 128..255 are no short addresses: the loco would not answer any more. */
+static void test_cv1_accepts_only_short_addresses(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(1, 42));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, settings_cv_write(1, 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, settings_cv_write(1, 128));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, settings_cv_write(1, 255));
+    TEST_ASSERT_EQUAL_UINT8(42, s_cv[1]);
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(1, 1));
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(1, 127));
+}
+
 static void test_cv7_readonly(void)
 {
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, settings_cv_write(7, 5));
@@ -342,7 +354,6 @@ static void test_config_defaults(void)
     TEST_ASSERT_EQUAL_UINT8(10, cfg.wifi_tx_dbm);
     TEST_ASSERT_EQUAL_UINT8(0, cfg.wifi_role);
     TEST_ASSERT_EQUAL_UINT8(0, cfg.sta_enabled);
-    TEST_ASSERT_EQUAL_UINT8(1, cfg.sta_fallback);
     TEST_ASSERT_EQUAL_STRING("", cfg.sta_ssid);
     TEST_ASSERT_EQUAL_STRING("", cfg.sta_password);
     TEST_ASSERT_EQUAL_UINT8(20, cfg.master_volume);
@@ -364,7 +375,6 @@ static void test_config_roundtrip(void)
     cfg.wifi_tx_dbm = 5;
     cfg.wifi_role = 1;
     cfg.sta_enabled = 1;
-    cfg.sta_fallback = 0;
     strncpy(cfg.sta_ssid, "HomeNet", sizeof(cfg.sta_ssid) - 1);
     strncpy(cfg.sta_password, "homepass1", sizeof(cfg.sta_password) - 1);
     cfg.master_volume = 55;
@@ -386,7 +396,6 @@ static void test_config_roundtrip(void)
     TEST_ASSERT_EQUAL_UINT8(cfg.wifi_tx_dbm, got.wifi_tx_dbm);
     TEST_ASSERT_EQUAL_UINT8(cfg.wifi_role, got.wifi_role);
     TEST_ASSERT_EQUAL_UINT8(cfg.sta_enabled, got.sta_enabled);
-    TEST_ASSERT_EQUAL_UINT8(cfg.sta_fallback, got.sta_fallback);
     TEST_ASSERT_EQUAL_STRING(cfg.sta_ssid, got.sta_ssid);
     TEST_ASSERT_EQUAL_STRING(cfg.sta_password, got.sta_password);
     TEST_ASSERT_EQUAL_UINT8(cfg.master_volume, got.master_volume);
@@ -1175,6 +1184,37 @@ static void test_cv7_migrated_from_old_blob(void)
     TEST_ASSERT_EQUAL_UINT8(128, s_cv[95]);
     cv_migrate_version(); /* idempotent */
     TEST_ASSERT_EQUAL_UINT8(SETTINGS_CV7_VERSION, s_cv[7]);
+}
+
+/* An ordinary update must keep the trims the user has set. */
+static void test_cv7_migration_keeps_user_trims(void)
+{
+    static const uint8_t from[] = {SETTINGS_CV7_TRIM_DEFAULTS, SETTINGS_CV7_VERSION - 1U};
+    for (unsigned i = 0; i < sizeof(from); ++i) {
+        s_cv[7] = from[i];
+        s_cv[66] = 100;
+        s_cv[95] = 0;
+        cv_migrate_version();
+        TEST_ASSERT_EQUAL_UINT8(SETTINGS_CV7_VERSION, s_cv[7]);
+        TEST_ASSERT_EQUAL_UINT8(100, s_cv[66]);
+        TEST_ASSERT_EQUAL_UINT8(0, s_cv[95]);
+    }
+}
+
+/* The web layer saves its cached config right after a CV63 write. Its old exact
+ * value may round to the same percentage and must not replace the new one. */
+static void test_cv63_reads_back_every_value(void)
+{
+    settings_config_t cache;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_load(&cache));
+    for (unsigned v = 0; v <= 255U; ++v) {
+        TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(63, (uint8_t)v));
+        cache.master_volume = settings_volume_pct_from_cv63((uint8_t)v);
+        TEST_ASSERT_EQUAL(ESP_OK, settings_save_deferred(&cache));
+        uint8_t got = 0;
+        TEST_ASSERT_EQUAL(ESP_OK, settings_cv_read(63, &got));
+        TEST_ASSERT_EQUAL_UINT8(v, got);
+    }
 }
 
 /* ---- function bindings (R1) ---- */
@@ -2020,6 +2060,48 @@ static void test_bemf_duty_load_save_clear(void)
     mock_sem_take_fail = 0;
 }
 
+/* ---- audit 2026-12-24 regressions ---- */
+
+static void test_cv8_default_volume_survives_reboot(void)
+{
+    settings_config_t cfg;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(63, 255));
+    mock_timer_now_us += SETTINGS_FLUSH_DELAY_US + 1;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_pending_flush());
+
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(8, 8));
+    mock_timer_now_us += SETTINGS_FLUSH_DELAY_US + 1;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_pending_flush());
+
+    s_cfg_valid = false; /* reboot: reload from NVS */
+    TEST_ASSERT_EQUAL(ESP_OK, settings_load(&cfg));
+    TEST_ASSERT_EQUAL_UINT8(20, cfg.master_volume);
+}
+
+static void cv8_reset_during_write(void)
+{
+    (void)settings_cv_write(8, 8);
+}
+
+/* The reset does not take the settings lock, so it can land in the middle of
+ * the worker's write. Its volume must still reach flash afterwards. */
+static void test_cv8_during_config_write_stays_pending(void)
+{
+    settings_config_t cfg;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_cv_write(63, 255));
+    mock_timer_now_us += SETTINGS_FLUSH_DELAY_US + 1;
+    mock_nvs_commit_hook = cv8_reset_during_write;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_pending_flush());
+    TEST_ASSERT_TRUE(s_pending);
+    mock_timer_now_us += SETTINGS_FLUSH_DELAY_US + 1;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_pending_flush());
+    TEST_ASSERT_FALSE(s_pending);
+
+    s_cfg_valid = false; /* reboot */
+    TEST_ASSERT_EQUAL(ESP_OK, settings_load(&cfg));
+    TEST_ASSERT_EQUAL_UINT8(20, cfg.master_volume);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2050,6 +2132,7 @@ int main(void)
     RUN_TEST(test_cv_read_write);
     RUN_TEST(test_cv_decoder_lock);
     RUN_TEST(test_cv7_readonly);
+    RUN_TEST(test_cv1_accepts_only_short_addresses);
     RUN_TEST(test_cv8_not_factory_reset);
     RUN_TEST(test_cv8_factory_reset);
     RUN_TEST(test_cv_out_of_range);
@@ -2096,6 +2179,8 @@ int main(void)
     RUN_TEST(test_master_volume_roundtrip_keeps_live_copies_in_sync);
     RUN_TEST(test_stale_config_cache_cannot_revert_cv63);
     RUN_TEST(test_cv7_migrated_from_old_blob);
+    RUN_TEST(test_cv7_migration_keeps_user_trims);
+    RUN_TEST(test_cv63_reads_back_every_value);
     RUN_TEST(test_func_bind_roundtrip);
     RUN_TEST(test_func_map_factory_and_bind_version);
     RUN_TEST(test_func_bind_legacy_convert);
@@ -2109,5 +2194,7 @@ int main(void)
     RUN_TEST(test_cv_snapshot_and_nmra_side_effects);
     RUN_TEST(test_rev_m11_reject_curve_as_unit);
     RUN_TEST(test_rev_s25_empty_bindings_are_present);
+    RUN_TEST(test_cv8_default_volume_survives_reboot);
+    RUN_TEST(test_cv8_during_config_write_stays_pending);
     return UNITY_END();
 }

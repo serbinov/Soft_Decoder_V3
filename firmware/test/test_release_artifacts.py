@@ -4,7 +4,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import struct
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -104,6 +106,25 @@ class ReleaseTests(unittest.TestCase):
         release.wav_info(wav())
         with self.assertRaises(ValueError):
             release.wav_info(wav()[:-1])
+
+    def test_refresh_packs_accepts_rebuilt_pack_but_not_changed_firmware(self):
+        source = Path(__file__).parents[2] / "release"
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "release"
+            shutil.copytree(source, copy)
+            args = argparse.Namespace(release=copy, legacy=False)
+            # Another valid pack under the published name: a rebuilt library.
+            shutil.copyfile(copy / "ADDITIPUS_scheme_sounds.asp", copy / "ADDITIPUS_sounds.asp")
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    release.verify(args)
+                release.refresh_packs(args)
+                release.verify(args)
+                firmware = copy / "flash_download_tool" / "firmware.bin"
+                firmware.write_bytes(firmware.read_bytes()[:-1] + b"\0")
+                release.refresh_packs(args)
+                with self.assertRaises(ValueError):
+                    release.verify(args)
 
     def test_verify_published_release_and_version(self):
         root = Path(__file__).resolve().parents[2]

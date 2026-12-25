@@ -1,6 +1,6 @@
 # Sound engine (`components/sound`)
 
-Version: firmware 0.38. The graph engine is the **single** sound behaviour
+Version: firmware 0.39. The graph engine is the **single** sound behaviour
 model. The legacy MDS/table sound-scheme subsystem (`sound_store`, `sound_scheme_t`,
 `.mds` files, `/api/sound/*`) has been removed; there is no migration path.
 
@@ -19,7 +19,8 @@ motor ─────▶ sound_task (20 ms) ─▶ motor_get_applied_speed ─�
 - `components/sound/src/sound.c` — RTOS task, runtime inputs, audio voice I/O.
 - `components/sound/src/sound_graph.c` — editor JSON parse + validation.
 - `components/sound/src/sound_graph_runner.c` — dependency-free semantic runner.
-- `components/sound/src/sound_graph_store.c` — atomic versioned JSON store.
+- `components/sound/src/sound_graph_store.c` — atomic versioned JSON store. Holds up to
+  64 projects; one place is kept for the built-in scheme, so 63 are free for the user.
 
 ## 2. Data model
 
@@ -34,6 +35,9 @@ continuously (`engine.hold` is then irrelevant).
   (`fn_press/release/on/off`, `engine_on/off`, `speed/accel/decel` ranges,
   `sample_done`), a unique per-source `priority` and a timing
   (`immediate`/`after_sample`).
+- **`hysteresis`** (0..32 speed units) narrows a `speed` range only while leaving
+  a sounding state. A silent state uses the plain range, so a steady speed near
+  the border of two bands always ends in one of them.
 - An **effect** is an entry point into a silent subgraph. The editor creates one
   only for real entry points (an Input/Fx trigger, a cue with an incoming input
   link, a direct-link target or an ambient speed/decel block); blocks reached
@@ -52,8 +56,7 @@ coast, dynamic brake, notch), gated by `dir` and `state`. For graph output/logic
 blocks the binding can additionally carry a compact variable condition
 (`FUNC_FLAG_COND`): up to two value comparisons, `AND`/`OR`, standard operators
 and inversion of the Logic False branch. `func_eval_ex()` resolves variable
-values through `sound_variable_get()`; `func_eval()` remains the condition-free
-compatibility wrapper. Logic actions are executed by `web_apply_function()`:
+values through `sound_variable_get()`. Logic actions are executed by `web_apply_function()`:
 mutes select graph silence, drive hold freezes the speed seen by the runner,
 coast/brake force idle, and notch edges shift that speed by ±1 step (clamped to
 ±24).

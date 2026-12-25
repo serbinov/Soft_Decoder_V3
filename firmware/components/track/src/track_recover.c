@@ -63,20 +63,16 @@ static int cmp_names(const void *a, const void *b)
  * sidecar. A power cut can leave them behind. The boot sweep runs before
  * web_init(), so no upload can be active:
  *   - .tmp files are uncommitted and always safe to drop;
- *   - .bak files may be the only copy of the previous sound, so only remove
- *     them once they are older than the grace period (no boot recovery replays
- *     them). WAVTXN1 journals are .bak files and follow the same age rule. */
-#define RECOVER_ARTIFACT_GRACE_S 300
+ *   - .bak files are copies of the replaced sound and the journal; the sound
+ *     itself always stays under its own name and nothing replays them. They
+ *     survive one boot as evidence: the first sweep renames them to .bak.tmp
+ *     and the next one removes them. There is no clock to judge their age. */
 #define RECOVER_MANIFEST_TMP "tracks.txt.tmp"
 
 static bool sweep_artifact_name(const char *n, bool *backup)
 {
     *backup = false;
     if (strcmp(n, RECOVER_MANIFEST_TMP) == 0) {
-        return true;
-    }
-    if (strcmp(n, "WAVTXN1") == 0) {
-        *backup = true;
         return true;
     }
     size_t len = strlen(n);
@@ -93,7 +89,8 @@ static bool sweep_artifact_name(const char *n, bool *backup)
     return false;
 }
 
-static void sweep_upload_artifacts(const char *dir)
+/* One pass over the directory: drop the .tmp files, or retire the .bak files. */
+static void sweep_pass(const char *dir, bool retire)
 {
     if (dir == NULL || storage_access_begin() != ESP_OK) {
         return;
@@ -103,11 +100,10 @@ static void sweep_upload_artifacts(const char *dir)
         storage_access_end();
         return;
     }
-    time_t now = time(NULL);
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         bool backup = false;
-        if (!sweep_artifact_name(ent->d_name, &backup)) {
+        if (!sweep_artifact_name(ent->d_name, &backup) || backup != retire) {
             continue;
         }
         char path[SETTINGS_TRACK_FILE_MAX + 160];
@@ -119,16 +115,26 @@ static void sweep_upload_artifacts(const char *dir)
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
             continue;
         }
-        bool stale = !backup;
-        if (backup && now > 0 && st.st_mtime > 0) {
-            stale = (now - st.st_mtime) >= RECOVER_ARTIFACT_GRACE_S;
+        bool done;
+        if (retire) {
+            char retired[sizeof(path) + 4];
+            snprintf(retired, sizeof(retired), "%s.tmp", path);
+            done = rename(path, retired) == 0;
+        } else {
+            done = remove(path) == 0 || errno == ENOENT;
         }
-        if (stale && remove(path) != 0 && errno != ENOENT) {
-            ESP_LOGW(TAG, "could not remove stale upload artifact %s", path);
+        if (!done) {
+            ESP_LOGW(TAG, "could not clean upload artifact %s", path);
         }
     }
     (void)closedir(d);
     storage_access_end();
+}
+
+static void sweep_upload_artifacts(const char *dir)
+{
+    sweep_pass(dir, false); /* first, so that a retired backup outlives this boot */
+    sweep_pass(dir, true);
 }
 
 /* Collect .wav file paths from one directory; `prefix` is prepended to build

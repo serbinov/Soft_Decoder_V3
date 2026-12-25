@@ -183,6 +183,7 @@ static bool s_install_marker;
 static bool s_install_storage_held;
 static bool s_install_formatted;
 static bool s_install_published;
+static bool s_stage_ready;   /* PROV_STAGE_DIR exists on the formatted volume */
 static char (*s_stage_names)[PROV_STAGE_NAME_MAX];
 static size_t s_stage_count;
 static uint64_t s_install_free_budget = UINT64_MAX;
@@ -211,6 +212,7 @@ static void install_session_reset(void)
     s_install_storage_held = false;
     s_install_formatted = false;
     s_install_published = false;
+    s_stage_ready = false;
     s_install_free_budget = UINT64_MAX;
     s_install_bytes_used = 0;
     s_install_files_used = 0;
@@ -258,15 +260,52 @@ static bool stage_add(const char *name)
     return true;
 }
 
+/* Arm boot recovery. Called immediately before the first destructive step, so
+ * a power loss in a session that has not touched the library keeps it. */
+static esp_err_t install_marker_arm(void)
+{
+    if (s_install_marker) {
+        return ESP_OK;
+    }
+    esp_err_t err = install_marker_set(1);
+    if (err == ESP_OK) {
+        s_install_marker = true;
+    }
+    return err;
+}
+
+/* Format the library volume and recreate the audio directory: the track
+ * manifest lives there and cannot be saved without it. */
+static esp_err_t install_format_library(void)
+{
+    esp_err_t err = storage_format();
+    if (err != ESP_OK) {
+        return err;
+    }
+    /* The old library is gone from here on, even if mkdir fails: the abort
+     * path must then clear its metadata too. Anything staged earlier in this
+     * session went with it. */
+    s_install_formatted = true;
+    s_stage_ready = false;
+    s_stage_count = 0;
+    s_install_bytes_used = 0;
+    s_install_files_used = 0;
+    if (PROV_MKDIR(PROV_AUDIO_DIR) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 /* Called after the pack index (or the PUT header) is validated and before the
  * first payload byte is written. It performs the destructive format only
- * after the aggregate size fits the free space measured before maintenance. */
+ * after the aggregate size fits the volume capacity (the format frees it all).
+ * A volume already formatted by WIPE only needs its staging directory. */
 static esp_err_t install_prepare(uint64_t payload_bytes, uint32_t files)
 {
     if (!install_budget_ok(payload_bytes, files)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    if (s_install_formatted) {
+    if (s_stage_ready) {
         return ESP_OK;
     }
     if (s_stage_names == NULL) {
@@ -276,20 +315,19 @@ static esp_err_t install_prepare(uint64_t payload_bytes, uint32_t files)
         }
     }
 
-    esp_err_t err = storage_format();
+    esp_err_t err = install_marker_arm();
+    if (err == ESP_OK && !s_install_formatted) {
+        err = install_format_library();
+    }
     if (err != ESP_OK) {
         return err;
     }
     prov_wdt_feed();
-    s_install_formatted = true;
-    s_stage_count = 0;
-    if (PROV_MKDIR(PROV_AUDIO_DIR) != 0 && errno != EEXIST) {
-        return ESP_FAIL;
-    }
     (void)PROV_RMDIR(PROV_STAGE_DIR);
     if (PROV_MKDIR(PROV_STAGE_DIR) != 0 && errno != EEXIST) {
         return ESP_FAIL;
     }
+    s_stage_ready = true;
     return ESP_OK;
 }
 
@@ -392,7 +430,7 @@ static void install_recover_incomplete(void)
     }
     bool ok = false;
     if (storage_maintenance_begin() == ESP_OK) {
-        ok = storage_format() == ESP_OK;
+        ok = install_format_library() == ESP_OK;
         storage_maintenance_end();
     }
     if (ok) {
@@ -403,6 +441,7 @@ static void install_recover_incomplete(void)
     } else {
         ESP_LOGE(TAG, "incomplete install rollback failed; will retry next boot");
     }
+    install_session_reset();
 }
 
 /* ---- UART helpers ----------------------------------------------------- */
@@ -902,8 +941,11 @@ static void handle_bemf_cmd(const char *line)
             send_line("CVSET-ERR range");
             return;
         }
-        (void)settings_cv_write((uint16_t)idx, (uint8_t)val);
-        (void)settings_cv_commit();
+        if (settings_cv_write((uint16_t)idx, (uint8_t)val) != ESP_OK ||
+            settings_cv_commit() != ESP_OK) {
+            send_line("CVSET-ERR write");
+            return;
+        }
         char ok[40];
         snprintf(ok, sizeof(ok), "CVSET-OK %d=%d", idx, val);
         send_line(ok);
@@ -1122,6 +1164,11 @@ static esp_err_t provision_pack_parse(const char *cmd)
             goto done;
         }
         pos += sizeof(eh);
+        if (eh[0] > AUDIO_PACK_NAME_MAX) {
+            send_line("PACK-ERR name");
+            err = ESP_ERR_INVALID_ARG;
+            goto done;
+        }
         if (!audio_pack_entry_head(eh, (uint64_t)size, &entries[i], &nlen)) {
             send_line("PACK-ERR index");
             err = ESP_ERR_INVALID_ARG;
@@ -1384,13 +1431,13 @@ static bool provision_transfer(bool *maintenance_started)
         return false;
     }
 
-    /* Measure the free space before taking the exclusive maintenance lease;
-     * storage_get_free_bytes() deliberately refuses while maintenance owns the
-     * filesystem. The value is a conservative upper bound: the following format
-     * can only free more space. */
-    uint64_t freeb = 0;
+    /* Measure the volume before taking the exclusive maintenance lease;
+     * storage_get_total_bytes() deliberately refuses while maintenance owns the
+     * filesystem. The limit is the capacity, not the free space: the install
+     * formats the volume first, so the old library does not take room. */
+    uint64_t capacity = 0;
     if (storage_is_mounted()) {
-        s_install_free_budget = (storage_get_free_bytes(&freeb) == ESP_OK) ? freeb : 0;
+        s_install_free_budget = (storage_get_total_bytes(&capacity) == ESP_OK) ? capacity : 0;
     } else {
         s_install_free_budget = UINT64_MAX;
     }
@@ -1404,12 +1451,6 @@ static bool provision_transfer(bool *maintenance_started)
     s_install_storage_held = true;
     s_pending_boot = NULL;
 
-    err = install_marker_set(1);
-    if (err != ESP_OK) {
-        send_line("PROV-ERR nvs");
-        return false;
-    }
-    s_install_marker = true;
     send_line("PROV-OK");
 
     /* Both sides switch to the fast baud for the bulk transfer. */
@@ -1454,6 +1495,10 @@ static bool provision_transfer(bool *maintenance_started)
              * immediately afterwards, so the decoder ends with no firmware,
              * NVS or sound library at all. Checked before WIPE because both
              * commands share the "WIPE" prefix. */
+            if (install_marker_arm() != ESP_OK) {
+                send_line("WIPECHIP-ERR nvs");
+                return false;
+            }
             esp_err_t cerr = storage_erase_chip(erase_progress);
             if (cerr != ESP_OK) {
                 ESP_LOGE(TAG, "provision: chip erase failed (%s)", esp_err_to_name(cerr));
@@ -1470,20 +1515,19 @@ static bool provision_transfer(bool *maintenance_started)
              * format the external NOR (sounds, graph projects, sidecars) and
              * let DONE persist an empty track list. Internal NVS is erased by
              * the host's full-chip erase before this handshake. */
-            if (!storage_is_mounted()) {
-                esp_err_t merr = storage_mount();
-                if (merr != ESP_OK) {
-                    send_line("WIPE-ERR mount");
-                    return false;
-                }
+            /* A blank or damaged chip cannot be mounted; the format needs no
+             * mount and is exactly what repairs it. */
+            if (install_marker_arm() != ESP_OK) {
+                send_line("WIPE-ERR nvs");
+                return false;
             }
-            esp_err_t werr = storage_format();
+            esp_err_t werr = install_format_library();
             if (werr != ESP_OK) {
                 ESP_LOGE(TAG, "provision: WIPE format failed (%s)", esp_err_to_name(werr));
                 send_line("WIPE-ERR storage");
                 return false;
             }
-            s_install_formatted = true;
+            tcount = 0; /* files received before the wipe are gone */
             send_line("WIPE-OK");
             continue;
         }
@@ -1593,8 +1637,7 @@ static bool provision_transfer(bool *maintenance_started)
         prov_wdt_feed();
         snprintf(path, sizeof(path), "%s/%s", PROV_STAGE_DIR, s_stage_names[i]);
         /* The listener runs in-place, so web maintenance has already inhibited
-         * playback. Inspection is read-only and allowed while inhibited;
-         * audio_validate_wav() would reject every file with INVALID_STATE. */
+         * playback. Inspection is read-only and allowed while inhibited. */
         if (audio_inspect_wav(path) != ESP_OK) {
             send_line("PROV-ERR wav");
             return false;
@@ -1726,24 +1769,31 @@ static void run_selftest_console(void)
  *   HIL-MOTOR <spd> <ms>   drive the motor at spd for ms, then stop
  * Replies HIL-*-OK / HIL-*-ERR. Only reachable from an explicit serial line;
  * test/hil/run_hil.ps1 sends them only with -Actuate / -Motor. */
+/* Range-check before the narrowing casts: 256 must not wrap to channel 0. */
+static bool hil_id_ok(int id) { return id >= 0 && id <= UINT8_MAX; }
+static bool hil_ms_ok(int ms) { return ms >= 0 && ms <= UINT16_MAX; }
+
 static void run_hil_act_console(const char *line)
 {
     char out[64];
     int a = 0, b = 0;
     if (strncmp(line, "HIL-AUX-SWEEP ", 14) == 0 && sscanf(line, "HIL-AUX-SWEEP %d", &a) == 1) {
-        uint8_t n = selftest_act_aux_sweep((uint16_t)a);
+        uint8_t n = hil_ms_ok(a) ? selftest_act_aux_sweep((uint16_t)a) : 0U;
         snprintf(out, sizeof(out), n ? "HIL-AUX-SWEEP-OK %u" : "HIL-AUX-SWEEP-ERR", n);
     } else if (strncmp(line, "HIL-AUX ", 8) == 0 && sscanf(line, "HIL-AUX %d %d", &a, &b) == 2) {
-        esp_err_t err = selftest_act_aux((uint8_t)a, (uint16_t)b);
+        esp_err_t err = hil_id_ok(a) && hil_ms_ok(b)
+                            ? selftest_act_aux((uint8_t)a, (uint16_t)b) : ESP_ERR_INVALID_ARG;
         snprintf(out, sizeof(out), err == ESP_OK ? "HIL-AUX-OK %d %d" : "HIL-AUX-ERR %d", a, b);
     } else if (strncmp(line, "HIL-FN-SWEEP ", 13) == 0 && sscanf(line, "HIL-FN-SWEEP %d", &a) == 1) {
-        uint8_t n = selftest_act_fn_sweep((uint16_t)a);
+        uint8_t n = hil_ms_ok(a) ? selftest_act_fn_sweep((uint16_t)a) : 0U;
         snprintf(out, sizeof(out), n ? "HIL-FN-SWEEP-OK %u" : "HIL-FN-SWEEP-ERR", n);
     } else if (strncmp(line, "HIL-FN ", 7) == 0 && sscanf(line, "HIL-FN %d %d", &a, &b) == 2) {
-        esp_err_t err = selftest_act_function((uint8_t)a, b != 0);
+        esp_err_t err = hil_id_ok(a) ? selftest_act_function((uint8_t)a, b != 0)
+                                     : ESP_ERR_INVALID_ARG;
         snprintf(out, sizeof(out), err == ESP_OK ? "HIL-FN-OK %d %d" : "HIL-FN-ERR %d", a, b);
     } else if (strncmp(line, "HIL-SOUND ", 10) == 0 && sscanf(line, "HIL-SOUND %d %d", &a, &b) == 2) {
-        esp_err_t err = selftest_act_sound((uint8_t)a, (uint16_t)b);
+        esp_err_t err = hil_id_ok(a) && hil_ms_ok(b)
+                            ? selftest_act_sound((uint8_t)a, (uint16_t)b) : ESP_ERR_INVALID_ARG;
         if (err == ESP_OK) {
             snprintf(out, sizeof(out), "HIL-SOUND-OK %d %d", a, b);
         } else {
@@ -1751,8 +1801,7 @@ static void run_hil_act_console(const char *line)
                      (err == ESP_ERR_NOT_FOUND) ? "no-track" : "bad-arg");
         }
     } else if (strncmp(line, "HIL-MOTOR ", 10) == 0 && sscanf(line, "HIL-MOTOR %d %d", &a, &b) == 2) {
-        /* Range-check before the uint8_t cast: 300 must not wrap to 44. */
-        if (a < 1 || a > 126 || b < 0) {
+        if (a < 1 || a > 126 || !hil_ms_ok(b)) {
             snprintf(out, sizeof(out), "HIL-MOTOR-ERR %d", a);
         } else {
             esp_err_t err = selftest_act_motor((uint8_t)a, (uint16_t)b);

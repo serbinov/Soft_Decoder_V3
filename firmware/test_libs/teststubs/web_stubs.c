@@ -693,6 +693,12 @@ esp_err_t esp_wifi_set_inactive_time(wifi_interface_t ifx, uint16_t sec)
     return (esp_err_t)mock_wifi_set_inactive_time_ret;
 }
 
+/* Fixed value: tests need repeatable results. */
+uint32_t esp_random(void)
+{
+    return 0x5EEDU;
+}
+
 esp_err_t esp_wifi_connect(void)
 {
     mock_wifi_connect_calls++;
@@ -1326,12 +1332,6 @@ esp_err_t audio_voice_set_volume_live(uint8_t voice, uint8_t volume)
     return ESP_OK;
 }
 
-esp_err_t audio_validate_wav(const char *path)
-{
-    (void)path;
-    return (esp_err_t)mock_audio_validate_ret;
-}
-
 esp_err_t audio_inspect_wav(const char *path)
 {
     (void)path;
@@ -1395,7 +1395,6 @@ bool motor_is_moving(void)
 {
     return mock_motor_applied_speed != 0U;
 }
-int mock_motor_stop_calls = 0;
 int mock_motor_set_speed_calls = 0;
 uint8_t mock_motor_set_speed_value = 0;
 bool mock_motor_set_speed_fwd = true;
@@ -1423,6 +1422,11 @@ bool motor_is_inhibited(void)
     return mock_motor_inhibit_reasons != 0;
 }
 
+bool motor_estop_latched(void)
+{
+    return (mock_motor_inhibit_reasons & MOTOR_INHIBIT_ESTOP) != 0;
+}
+
 motor_bemf_cal_info_t mock_bemf_cal_info;
 motor_bemf_base_info_t mock_bemf_base_info;
 int mock_bemf_enabled = 1;
@@ -1436,11 +1440,6 @@ int mock_bemf_cal_cancel_ret = ESP_OK;
 int mock_bemf_cal_cancel_calls = 0;
 int mock_bemf_set_enabled_calls = 0;
 int mock_bemf_set_before_save = 0;
-
-void motor_stop(void)
-{
-    mock_motor_stop_calls++;
-}
 
 int mock_motor_emergency_stop_calls = 0;
 
@@ -1767,6 +1766,7 @@ const sound_editor_asset_t sound_editor_assets[] = {
 const size_t sound_editor_asset_count = sizeof(sound_editor_assets) / sizeof(sound_editor_assets[0]);
 char mock_graph_json[SG_MAX_JSON + 1];
 uint32_t mock_graph_revision;
+esp_err_t mock_graph_room_err; /* the test resets it */
 esp_err_t mock_graph_list_err;
 esp_err_t mock_graph_save_err, mock_graph_read_err, mock_graph_select_err;
 esp_err_t mock_graph_assets_err, mock_graph_prepare_err, mock_graph_reference_err;
@@ -1825,6 +1825,13 @@ void sound_graph_prime_functions(uint32_t levels) { mock_graph_primed = levels; 
 esp_err_t sg_store_save(const char *id, uint32_t expected, const char *json, size_t len, uint32_t *revision, sg_diagnostic_t *diag)
 {
     ++mock_graph_save_calls;
+    if (mock_graph_room_err != ESP_OK) {
+        if (diag) {
+            memset(diag, 0, sizeof(*diag));
+            snprintf(diag->message, sizeof(diag->message), "Too many saved projects; delete one first");
+        }
+        return mock_graph_room_err;
+    }
     if (mock_graph_save_err != ESP_OK) return mock_graph_save_err;
     sg_graph_t *graph = malloc(sizeof(*graph));
     if (graph == NULL) return ESP_ERR_NO_MEM;
@@ -1857,6 +1864,7 @@ esp_err_t sg_store_save_draft(const char *id, uint32_t expected, const char *jso
     memcpy(mock_graph_json, json, len); mock_graph_json[len] = '\0';
     *revision = ++mock_graph_revision; return ESP_OK;
 }
+esp_err_t sg_store_has_room(const char *id) { (void)id; return mock_graph_room_err; }
 esp_err_t sg_store_save_force(const char *id, const char *json, size_t len, uint32_t *revision, sg_diagnostic_t *diag)
 {
     return sg_store_save(id, mock_graph_revision, json, len, revision, diag);
@@ -2145,7 +2153,6 @@ void mock_web_reset(void)
 
     mock_motor_speed = 0;
     mock_motor_forward = true;
-    mock_motor_stop_calls = 0;
     mock_motor_set_speed_calls = 0;
     mock_motor_set_speed_value = 0;
     mock_motor_set_speed_fwd = true;

@@ -316,6 +316,10 @@ esp_err_t bemf_cal_post(httpd_req_t *req)
                                   ? "{\"ok\":true}"
                                   : "{\"ok\":false,\"error\":\"calibration busy\"}");
     }
+    if (motor_estop_latched()) {
+        web_control_give();
+        return send_json(req, "{\"ok\":false,\"error\":\"emergency stop active\"}");
+    }
     esp_err_t err = motor_bemf_cal_start_ex(&cfg);
     web_control_give();
     if (err == ESP_ERR_INVALID_STATE) {

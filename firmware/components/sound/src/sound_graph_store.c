@@ -1,6 +1,9 @@
 #include "sound_graph_store.h"
 #include "audio.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "storage.h"
 
 #include <dirent.h>
@@ -27,6 +30,8 @@
 #endif
 
 #define SG_PATH_CAP 256U
+#define SG_BUSY_POLL_MS 10U
+#define SG_BUSY_WAIT_MS 5000U /* below the 10 s task watchdog */
 #define SG_SCAN_BYTES (32U * 1024U * 1024U)
 static const char *TAG = "sound_graph_store";
 static atomic_flag s_store_busy = ATOMIC_FLAG_INIT;
@@ -43,7 +48,12 @@ static esp_err_t diagnostic(sg_diagnostic_t *d, esp_err_t err, const char *messa
 
 static esp_err_t enter(void)
 {
-    if (atomic_flag_test_and_set(&s_store_busy)) { return ESP_ERR_TIMEOUT; }
+    /* Another request may be scanning the projects: wait for it, a pack import
+     * must not fail because somebody opened the project list. */
+    for (unsigned waited = 0; atomic_flag_test_and_set(&s_store_busy); waited += SG_BUSY_POLL_MS) {
+        if (waited >= SG_BUSY_WAIT_MS) { return ESP_ERR_TIMEOUT; }
+        vTaskDelay(pdMS_TO_TICKS(SG_BUSY_POLL_MS));
+    }
     esp_err_t err = storage_access_begin();
     if (err == ESP_OK && !storage_is_mounted()) {
         storage_access_end(); err = ESP_ERR_INVALID_STATE;
@@ -303,6 +313,55 @@ static void prune_locked(const char *id, uint32_t latest)
     closedir(dir);
 }
 
+/* Saved projects, one .latest pointer each. */
+static esp_err_t count_projects(size_t *projects)
+{
+    *projects = 0;
+    char path[SG_PATH_CAP];
+    esp_err_t err = path_make(path, "", 0, NULL);
+    if (err != ESP_OK) { return err; }
+    DIR *dir = opendir(path);
+    if (!dir) { return ESP_FAIL; }
+    struct dirent *entry; size_t entries = 0;
+    while (err == ESP_OK) {
+        errno = 0; entry = readdir(dir);
+        if (!entry) { if (errno) { err = ESP_FAIL; } break; }
+        if (++entries > SG_STORE_MAX_ENTRIES) { err = ESP_ERR_INVALID_SIZE; break; }
+        size_t n = strlen(entry->d_name);
+        if (n > 7 && !strcmp(entry->d_name + n - 7, ".latest")) { ++*projects; }
+    }
+    if (closedir(dir) != 0) { err = ESP_FAIL; }
+    return err;
+}
+
+/* sg_store_list() cannot return more than SG_STORE_MAX_PROJECTS: one extra
+ * project would hide them all. Called for a project that is not stored yet. */
+static esp_err_t room_for_new_locked(const char *id)
+{
+    size_t projects = 0, limit = SG_STORE_MAX_PROJECTS;
+    esp_err_t err = count_projects(&projects);
+    if (err != ESP_OK) { return err; }
+    if (strcmp(id, SG_DEFAULT_PROJECT_ID)) {
+        uint32_t revision = 0, size = 0, crc = 0;
+        if (latest_read(SG_DEFAULT_PROJECT_ID, &revision, &size, &crc) == ESP_ERR_NOT_FOUND) { --limit; }
+    }
+    return projects >= limit ? ESP_ERR_INVALID_SIZE : ESP_OK;
+}
+
+esp_err_t sg_store_has_room(const char *id)
+{
+    if (!sg_id_valid(id)) { return ESP_ERR_INVALID_ARG; }
+    esp_err_t err = enter();
+    if (err != ESP_OK) { return err; }
+    uint32_t revision = 0, size = 0, crc = 0;
+    err = latest_read(id, &revision, &size, &crc);
+    if (err == ESP_ERR_NOT_FOUND) {
+        err = ensure_dir();
+        if (err == ESP_OK) { err = room_for_new_locked(id); }
+    }
+    leave(); return err;
+}
+
 static esp_err_t store_save_impl(const char *id, uint32_t expected, bool check_expected,
                                  bool validate, const char *json, size_t len, uint32_t *newrev,
                                  sg_diagnostic_t *diag)
@@ -324,11 +383,18 @@ static esp_err_t store_save_impl(const char *id, uint32_t expected, bool check_e
     if (err != ESP_OK) { return err; }
     uint32_t current = 0, size = 0, crc = 0, revision = 0;
     err = latest_read(id, &current, &size, &crc);
-    if (err == ESP_ERR_NOT_FOUND) { err = ESP_OK; }
+    bool is_new = err == ESP_ERR_NOT_FOUND;
+    if (is_new) { err = ESP_OK; }
     if (err == ESP_OK && check_expected && current != expected) {
         err = diagnostic(diag, ESP_ERR_INVALID_STATE, "Stale expectedRevision");
     }
     if (err == ESP_OK) { err = ensure_dir(); }
+    if (err == ESP_OK && is_new) {
+        err = room_for_new_locked(id);
+        if (err == ESP_ERR_INVALID_SIZE) {
+            err = diagnostic(diag, ESP_ERR_INVALID_SIZE, "Too many saved projects; delete one first");
+        }
+    }
     if (err == ESP_OK) { err = next_revision(id, &revision); }
     char path[SG_PATH_CAP], record[96], name[SG_ID_CAP + 8];
     if (err == ESP_OK) { err = path_make(path, id, revision, "json"); }
@@ -794,6 +860,13 @@ esp_err_t sg_store_list(sg_store_descriptor_t *out, size_t cap, size_t *count)
     leave(); return err;
 }
 
+/* Store scans and WAV checksums can outlast the task watchdog on a slow NOR.
+ * Feed it per bounded step; callers that are not subscribed are left alone. */
+static void store_wdt_feed(void)
+{
+    if (esp_task_wdt_status(NULL) == ESP_OK) { (void)esp_task_wdt_reset(); }
+}
+
 static uint32_t le32(const unsigned char *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -856,7 +929,9 @@ static esp_err_t asset_inspect_locked(const char *file, sg_asset_t *out, sg_diag
     unsigned char buffer[512];
     if (ok) { ok = fseek(f, 0, SEEK_SET) == 0; }
     uint32_t total = 0;
+    store_wdt_feed();
     while (ok) {
+        if ((total & 0xFFFFU) == 0U) { store_wdt_feed(); }
         size_t got = fread(buffer, 1, sizeof(buffer), f);
         crc = crc_update(crc, buffer, got); total += (uint32_t)got;
         if (got < sizeof(buffer)) { ok = !ferror(f) && total == (uint32_t)end; break; }
@@ -953,6 +1028,10 @@ esp_err_t sg_store_file_referenced_except(const char *except_id, const char *fil
 {
     if (!referenced) { return ESP_ERR_INVALID_ARG; }
     *referenced = true;
+    if (file && strlen(file) >= SG_FILE_CAP) {
+        *referenced = false; /* too long to be named in any scheme */
+        return ESP_OK;
+    }
     if (!sg_filename_valid(file)) { return ESP_ERR_INVALID_ARG; }
     if (except_id != NULL && !sg_id_valid(except_id)) { return ESP_ERR_INVALID_ARG; }
     esp_err_t err = enter();
@@ -978,6 +1057,7 @@ esp_err_t sg_store_file_referenced_except(const char *except_id, const char *fil
         /* The bundled project is being replaced as a whole, so its old
          * revisions must not block dropping files that it referenced. */
         if (except_id != NULL && strcmp(id, except_id) == 0) continue;
+        store_wdt_feed();
         char *json = NULL; size_t len = 0; uint32_t actual;
         err = read_locked(id, 0, &json, &len, &actual);
         if (err == ESP_OK && (bytes += len) > SG_SCAN_BYTES) { err = ESP_ERR_INVALID_SIZE; }

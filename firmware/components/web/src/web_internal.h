@@ -24,7 +24,9 @@
 #endif
 #define UPLOAD_MAX (2 * 1024 * 1024)
 #define WEB_PATH_MAX 640
-#define WEB_LIB_NAME_MAX (AUDIO_PACK_NAME_MAX + 1)
+/* Base names in the library. New sounds are limited to AUDIO_PACK_NAME_MAX, but
+ * older packs could install up to 63 bytes. */
+#define WEB_LIB_NAME_MAX 64
 /* Journal entries store the final "<name>.wav" (base name + 4 chars). */
 #define PACK_JOURNAL_FILE_MAX (WEB_LIB_NAME_MAX + 4)
 #define WEB_LIB_JSON_MAX (96U * 1024U)
@@ -319,4 +321,3 @@ void web_wifi_sta_status(char *ip, size_t ip_len, int *rssi, bool *connected,
                          bool *enabled);
 bool web_wifi_ap_active(void);
 esp_err_t web_wifi_enable_ap_fallback(void);
-void web_wifi_set_sta_fallback(bool enabled);

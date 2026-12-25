@@ -43,6 +43,14 @@ static bool blocked, mounted, audio_failure, native_rename_mode;
 static const char *fail_remove_match;
 static bool fail_remove_hit;
 
+static bool wdt_subscribed;
+static unsigned wdt_feeds;
+esp_err_t esp_task_wdt_status(TaskHandle_t task)
+{
+    (void)task; return wdt_subscribed ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+esp_err_t esp_task_wdt_reset(void) { ++wdt_feeds; return ESP_OK; }
+
 bool storage_is_mounted(void) { return mounted; }
 const char *storage_get_root(void) { return root; }
 esp_err_t storage_access_begin(void)
@@ -368,6 +376,31 @@ static void test_storage_admission_and_serialization(void)
     mounted = true; atomic_flag_test_and_set(&s_store_busy);
     TEST_ASSERT_EQUAL_INT(ESP_ERR_TIMEOUT, sg_store_save("a", 0, json, strlen(json), &revision, NULL));
     atomic_flag_clear(&s_store_busy); save_json("a", 0, json); free(json);
+}
+/* Somebody else holds the store for a moment: the request waits for it. */
+static void (*mock_vtask_delay_hook)(void);
+void vTaskDelay(const TickType_t ticks)
+{
+    (void)ticks;
+    if (mock_vtask_delay_hook != NULL) mock_vtask_delay_hook();
+}
+static void release_store(void) { atomic_flag_clear(&s_store_busy); }
+static void test_busy_store_is_waited_for(void)
+{
+    char *json = fixture("a", "", NULL);
+    atomic_flag_test_and_set(&s_store_busy);
+    mock_vtask_delay_hook = release_store;
+    save_json("a", 0, json);
+    mock_vtask_delay_hook = NULL;
+    free(json);
+
+    /* Longer than a scheme can name: never referenced, still deletable. */
+    char name[72];
+    memset(name, 'n', 63);
+    snprintf(name + 63, sizeof(name) - 63, ".wav");
+    bool referenced = true;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced(name, &referenced));
+    TEST_ASSERT_FALSE(referenced);
 }
 static void put32(unsigned char *p, uint32_t v)
 {
@@ -895,6 +928,57 @@ static void test_seed_default_skips_invalid_latest_draft(void)
     TEST_ASSERT_EQUAL_INT(ESP_OK, sg_assets_validate(graph, &diag));
     free(graph); free(out); free(valid); free(draft); free(seed);
 }
+/* ---- audit 2026-12-24 regressions ---- */
+static void test_project_limit_never_breaks_the_list(void)
+{
+    esp_err_t last = ESP_OK;
+    for (unsigned i = 0; i <= SG_STORE_MAX_PROJECTS; ++i) {
+        char id[SG_ID_CAP]; snprintf(id, sizeof(id), "p%u", i);
+        char *json = fixture(id, "", NULL); uint32_t revision = 0;
+        last = sg_store_save(id, 0, json, strlen(json), &revision, NULL);
+        free(json);
+        if (i < SG_STORE_MAX_PROJECTS - 1U) { TEST_ASSERT_EQUAL_INT(ESP_OK, last); }
+        else { TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE, last); }
+    }
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE, sg_store_has_room("p64"));
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_has_room("p0"));
+    /* The last place is kept for the built-in project. */
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_has_room(SG_DEFAULT_PROJECT_ID));
+    char *builtin = fixture(SG_DEFAULT_PROJECT_ID, "", NULL);
+    save_json(SG_DEFAULT_PROJECT_ID, 0, builtin); free(builtin);
+    static sg_store_descriptor_t list[SG_STORE_MAX_PROJECTS + 1U]; size_t count = 0;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_list(list, SG_STORE_MAX_PROJECTS, &count));
+    TEST_ASSERT_EQUAL_UINT(SG_STORE_MAX_PROJECTS, count);
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE, last);
+    /* Existing projects can still be saved; deleting one makes room. */
+    char *json = fixture("p0", "", NULL); uint32_t revision = 0; bool selected;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_save("p0", 1, json, strlen(json), &revision, NULL));
+    free(json);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_delete("p1", &selected));
+    json = fixture("p64", "", NULL);
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_save("p64", 0, json, strlen(json), &revision, NULL));
+    free(json);
+}
+
+/* Scans run once per file of a pack: every project read must feed the task
+ * watchdog, but only for a caller that is subscribed to it. */
+static void test_reference_scan_feeds_watchdog(void)
+{
+    static const char *const ids[] = { "a", "b", "c" };
+    for (unsigned i = 0; i < 3U; ++i) {
+        char *json = fixture(ids[i], "", NULL); save_json(ids[i], 0, json); free(json);
+    }
+    bool referenced = true;
+    wdt_feeds = 0; wdt_subscribed = false;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced("other.wav", &referenced));
+    TEST_ASSERT_EQUAL_UINT(0, wdt_feeds);
+    wdt_subscribed = true;
+    TEST_ASSERT_EQUAL_INT(ESP_OK, sg_store_file_referenced("other.wav", &referenced));
+    wdt_subscribed = false;
+    TEST_ASSERT_FALSE(referenced);
+    TEST_ASSERT_EQUAL_UINT(3, wdt_feeds);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -911,6 +995,7 @@ int main(void)
     RUN_TEST(test_selection_failures_and_restoration);
     RUN_TEST(test_bounded_list_and_ignored_temp);
     RUN_TEST(test_storage_admission_and_serialization);
+    RUN_TEST(test_busy_store_is_waited_for);
     RUN_TEST(test_inspect_crc_and_manifest_validation);
     RUN_TEST(test_missing_assets_and_missing_manifest_drafts);
     RUN_TEST(test_invalid_wav_and_paths);
@@ -924,10 +1009,12 @@ int main(void)
     RUN_TEST(test_missing_revision_fails_reference_scan);
     RUN_TEST(test_zero_duration_and_malformed_wav_chunks);
     RUN_TEST(test_reference_and_revision_scan_bounds);
+    RUN_TEST(test_reference_scan_feeds_watchdog);
     RUN_TEST(test_invalid_arguments_and_missing_selection_target);
     RUN_TEST(test_native_atomic_pointer_replacement);
     RUN_TEST(test_seed_default_builds_manifest_and_defers_to_saved_project);
     RUN_TEST(test_seed_default_accepts_non_terminated_blob);
     RUN_TEST(test_seed_default_skips_invalid_latest_draft);
+    RUN_TEST(test_project_limit_never_breaks_the_list);
     return UNITY_END();
 }

@@ -61,6 +61,7 @@ static bool s_function_cleanup_requested;
 static bool s_brownout_latched;
 static bool s_brownout_block_logged;
 static bool s_layout_ok = true;
+static bool s_pins_ok = true;
 
 static bool platform_layout_ok(void)
 {
@@ -98,7 +99,9 @@ static bool brownout_clear_if_safe(void)
     portENTER_CRITICAL(&s_safety_mux);
     s_brownout_latched = false;
     s_brownout_block_logged = false;
-    if (!s_motor_stall_latched) {
+    /* The SAFETY inhibit is shared: a clean stop only clears the brownout
+     * cause, never a failed platform layout or pin map. */
+    if (!s_motor_stall_latched && s_layout_ok && s_pins_ok) {
         (void)motor_set_inhibit_reason(MOTOR_INHIBIT_SAFETY, false);
         cleared = true;
     }
@@ -107,7 +110,7 @@ static bool brownout_clear_if_safe(void)
         ESP_LOGW(TAG, "BROWNOUT latch cleared by a clean stop");
         web_log_event("Power", "brownout recovery: clean stop received");
     } else {
-        ESP_LOGW(TAG, "BROWNOUT latch cleared; stall inhibit retained");
+        ESP_LOGW(TAG, "BROWNOUT latch cleared; safety inhibit retained");
     }
     return cleared;
 }
@@ -119,7 +122,8 @@ static void brownout_clear_on_clean_stop(void)
 
 /* G-RTOS-4: a brownout reset may leave the throttle at the last non-zero
  * speed. Latch motion off at boot and only release it after an explicit stop
- * (or a clean power cycle). Returning true means the command was consumed by
+ * (or a clean power cycle). As with the emergency stop below, a broadcast stop
+ * does not count. Returning true means the command was consumed by
  * the recovery policy and must not reach the motor. */
 static bool brownout_blocks_motion(uint8_t speed128)
 {
@@ -136,7 +140,38 @@ static bool brownout_blocks_motion(uint8_t speed128)
         }
         return true;
     }
-    (void)brownout_clear_if_safe();
+    if (!dcc_speed_is_broadcast()) (void)brownout_clear_if_safe();
+    return false;
+}
+
+/* The web emergency stop is held until this locomotive's throttle is set to
+ * zero. A broadcast stop does not count: the station resumes the old speed
+ * afterwards. Call with the rails lease held; true means "ignore the speed". */
+static bool estop_blocks_motion(uint8_t speed128)
+{
+    static bool logged;
+    if (!motor_estop_latched()) {
+        logged = false;
+        return false;
+    }
+    /* DCC is driving: a rail dropout must not pass for a DC throttle at zero. */
+    track_note_dcc_motor_command();
+    if (speed128 != 0U) {
+        if (!logged) {
+            logged = true;
+            ESP_LOGW(TAG, "E-STOP latch: speed %u ignored until speed 0",
+                     (unsigned)speed128);
+            web_log_event("Стоп", "скорость %u не принята: сначала поставьте 0",
+                          (unsigned)speed128);
+        }
+        return true;
+    }
+    if (!dcc_speed_is_broadcast()) {
+        (void)motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, false);
+        logged = false;
+        ESP_LOGW(TAG, "E-STOP latch cleared by DCC speed 0");
+        web_log_event("Стоп", "экстренный стоп снят: скорость 0");
+    }
     return false;
 }
 
@@ -160,6 +195,10 @@ static void on_dcc_speed(uint8_t speed128, bool forward)
             (void)motor_set_speed(0, forward);
             web_motion_changed(0, forward);
         }
+        return;
+    }
+    if (estop_blocks_motion(speed128)) {
+        web_control_rails_end();
         return;
     }
     /* A brownout recovery latch applies only while the rails own control;
@@ -314,14 +353,26 @@ static bool dcc_packet_timed_out(int64_t now)
 {
     /* Lock-free source check: a REST handler holding the control mutex across
      * NVS work must not look like "web mode" and clear the DCC-timeout inhibit. */
-    if (!web_control_source_is_rails() || track_is_dc_mode()) {
+    if (!web_control_source_is_rails()) {
         return false;
+    }
+    int64_t last = dcc_last_packet_us();
+    if (track_is_dc_mode()) {
+        /* Plain DC on the rails is an analog power source only when CV29 bit 2
+         * permits it. Otherwise it is a DCC failure (hung station, braking
+         * section): nobody drives the motor, so the packet time-out must stop
+         * it. A bench supply that never carried DCC is not a failure. */
+        uint8_t cv29 = 0;
+        bool permitted = settings_cv_read(29, &cv29) == ESP_OK && (cv29 & 0x04U) != 0U;
+        if (permitted || last == 0) {
+            return false;
+        }
     }
     uint8_t cv11 = 0;
     (void)settings_cv_read(11, &cv11);
     /* NMRA packet time-out: 0 disables it, otherwise 0.5 s per CV11 unit
      * (max 255 -> ~127 s, above the required 20 s minimum). */
-    return cv11 != 0U && now - dcc_last_packet_us() > (int64_t)cv11 * 500000LL;
+    return cv11 != 0U && now - last > (int64_t)cv11 * 500000LL;
 }
 
 static void persistence_task(void *arg)
@@ -638,7 +689,8 @@ void app_main(void)
     }
     /* Validate after the outputs are safe: a bad map must inhibit motion,
      * not abort the boot with floating pins. */
-    if (pinmap_validate() != ESP_OK) {
+    s_pins_ok = pinmap_validate() == ESP_OK;
+    if (!s_pins_ok) {
         ESP_LOGE(TAG, "Pin map validation failed: motion inhibited");
         (void)motor_set_inhibit_reason(MOTOR_INHIBIT_SAFETY, true);
     }
@@ -675,7 +727,8 @@ void app_main(void)
     }
 
     ESP_ERROR_CHECK(motor_init());
-    if (!s_layout_ok) {
+    /* motor_init() starts with a clean inhibit mask: apply both again. */
+    if (!s_layout_ok || !s_pins_ok) {
         (void)motor_set_inhibit_reason(MOTOR_INHIBIT_SAFETY, true);
     }
     if (s_brownout_latched) {

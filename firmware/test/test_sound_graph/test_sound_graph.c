@@ -801,11 +801,44 @@ static void test_speed_hysteresis_rejects_threshold_jitter(void)
     g->transitions[up].condition.has_min = true; g->transitions[up].condition.min = 100;
     g->transitions[down].condition.has_max = true; g->transitions[down].condition.max = 100;
     init_runner(); r->armed = true;
-    sg_runner_tick(r,101,0,true,20); TEST_ASSERT_EQUAL(0,plays);
-    sg_runner_tick(r,102,0,true,20); TEST_ASSERT_EQUAL(1,plays);
+    /* A silent state takes the plain threshold, a sounding one adds the margin. */
+    sg_runner_tick(r,99,0,true,20); TEST_ASSERT_EQUAL(0,plays);
+    sg_runner_tick(r,100,0,true,20); TEST_ASSERT_EQUAL(1,plays);
     sg_runner_tick(r,100,0,true,20); TEST_ASSERT_EQUAL_UINT8(1,r->channels[0].state);
     sg_runner_tick(r,99,0,true,20); TEST_ASSERT_EQUAL_UINT8(1,r->channels[0].state);
     sg_runner_tick(r,98,0,true,20); TEST_ASSERT_EQUAL_UINT8(0,r->channels[0].state);
+}
+/* The built-in scheme joins its speed bands through a silent state. Any steady
+ * speed must end in a sounding state, however abruptly the throttle got there. */
+static void test_default_scheme_is_never_silent_at_steady_speed(void)
+{
+    char path[512]; snprintf(path,sizeof(path),"%s",__FILE__);
+    char *slash = strrchr(path,'/'), *back = strrchr(path,'\\');
+    if (back != NULL && (slash == NULL || back > slash)) { slash = back; }
+    TEST_ASSERT_NOT_NULL(slash);
+    snprintf(slash,sizeof(path)-(size_t)(slash-path),"/../../components/sound/data/default_scheme.json");
+    FILE *f = fopen(path,"rb"); TEST_ASSERT_NOT_NULL(f);
+    static char json[SG_MAX_JSON + 1U]; size_t len = fread(json,1,SG_MAX_JSON,f); fclose(f);
+    TEST_ASSERT_EQUAL(ESP_OK,sg_parse(json,len,g,&diagnostic));
+    TEST_ASSERT_EQUAL(ESP_OK,sg_validate(g,&diagnostic));
+    TEST_ASSERT_EQUAL_UINT8(3,g->hysteresis);
+    static const uint8_t from[] = {0, 1, 34, 63, 90, 126};
+    for (unsigned start = 0; start < sizeof(from); ++start) {
+        for (unsigned to = 0; to <= 126; ++to) {
+            init_runner(); r->armed = true;
+            for (unsigned phase = 0; phase < 2; ++phase) {
+                uint8_t speed = sound_speed_from_dcc128(phase == 0 ? from[start] : (uint8_t)to);
+                for (unsigned i = 0; i < 60; ++i) {
+                    for (unsigned v = 0; v < 25; ++v) {
+                        audio_state[v] = i % 10 == 9 ? SG_AUDIO_DONE : SG_AUDIO_PLAYING;
+                    }
+                    sg_runner_tick(r,speed,0,true,20);
+                }
+            }
+            char msg[48]; snprintf(msg,sizeof(msg),"silent: %u -> %u",(unsigned)from[start],to);
+            TEST_ASSERT_TRUE_MESSAGE(g->states[r->channels[0].state].file[0] != 0,msg);
+        }
+    }
 }
 static void test_state_and_asset_capacity(void)
 {
@@ -1292,6 +1325,21 @@ static void test_sound_runtime_api_playback_and_ducking(void)
     TEST_ASSERT_EQUAL_UINT8(0, s_audio_live_volume[19]);
     TEST_ASSERT_EQUAL_UINT8(0, s_audio_live_volume[0]);
 
+    /* A silent state leaves the fading voice at its volume; mute still works. */
+    sound_set_logic(false, false, false, false, 0);
+    uint8_t engine_state = s_graph_runner->channels[0].state;
+    s_graph_runner->channels[0].state = s_graph->engine_entry_index;
+    unsigned live_before = s_audio_live_volume_calls;
+    s_audio_live_volume[19] = 33;
+    sound_apply_duck_locked();
+    TEST_ASSERT_EQUAL_UINT8(33, s_audio_live_volume[19]);
+    s_mute = true;
+    sound_apply_duck_locked();
+    s_mute = false;
+    TEST_ASSERT_EQUAL_UINT8(0, s_audio_live_volume[19]);
+    TEST_ASSERT_TRUE(s_audio_live_volume_calls > live_before);
+    s_graph_runner->channels[0].state = engine_state;
+
     /* Hold/notch/coast/dynamic-brake clamp paths without crashing. */
     sound_set_logic(false, true, false, false, 4);
     sound_set_speed(100, true);
@@ -1412,7 +1460,7 @@ int main(void)
     RUN_TEST(test_engine_endless_loop_changes_band_immediately); RUN_TEST(test_pending_boundary_rechecks_condition_and_loop_replays); RUN_TEST(test_finite_loop_repeats_then_sample_done); RUN_TEST(test_loop_timeout_covers_whole_loop_not_one_sample); RUN_TEST(test_no_free_voice_is_retried_not_failed); RUN_TEST(test_parse_state_loops_field); RUN_TEST(test_sample_done_silent_next_tick_and_audible_once);
     RUN_TEST(test_async_and_admission_failure_stop_channel); RUN_TEST(test_effect_channels_do_not_interrupt_engine);
     RUN_TEST(test_filtered_accel_and_decel_ranges); RUN_TEST(test_silent_cycles_and_temporal_events);
-    RUN_TEST(test_speed_hysteresis_rejects_threshold_jitter); RUN_TEST(test_state_and_asset_capacity);
+    RUN_TEST(test_speed_hysteresis_rejects_threshold_jitter); RUN_TEST(test_default_scheme_is_never_silent_at_steady_speed); RUN_TEST(test_state_and_asset_capacity);
     RUN_TEST(test_pending_cannot_mask_current_immediate_and_event_is_not_latched);
     RUN_TEST(test_reachability_union_and_shared_states); RUN_TEST(test_shared_frontend_fixture_verdicts);
     RUN_TEST(test_direction_condition); RUN_TEST(test_random_selects_among_equal_priority_options);

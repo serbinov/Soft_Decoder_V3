@@ -37,9 +37,13 @@ if ($files.Count -eq 0) {
     exit 1
 }
 if ($files.Count -gt 20) {
-    Write-Host ("[ERROR] {0} WAV files: the UART provisioner supports at most 20 slots." -f $files.Count) -ForegroundColor Red
-    Write-Host "[HINT]  Build a sound container (.asp) in the panel and upload it on the device web page." -ForegroundColor Yellow
-    exit 1
+    # Slot upload (PUT) has 20 slots; a larger library goes as one .asp pack.
+    Write-Host ("[INFO] {0} sound files from {1} -> one .asp pack" -f $files.Count, $SoundDir)
+    . (Join-Path $PSScriptRoot "tools\sound_pack_lib.ps1")
+    $repo = Split-Path $PSScriptRoot -Parent
+    $pack = New-SoundPack $repo $SoundDir
+    if (-not $pack) { exit 1 }
+    exit (Send-SoundPack $repo $Port $pack)
 }
 Write-Host ("[INFO] {0} sound files from {1} -> slots 1..{0}" -f $files.Count, $SoundDir)
 Write-Host "[INFO] Port: $Port  (erase external flash + upload sounds)"

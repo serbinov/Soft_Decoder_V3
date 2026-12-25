@@ -110,6 +110,18 @@ class AspCryptoTests(unittest.TestCase):
             self.assertTrue((dst / "OldName.wav").is_file())
             self.assertTrue((dst / "NewName.wav").is_file())
 
+    def test_old_pack_with_long_name_can_be_unpacked(self):
+        name = b"n" * 63
+        pcm = b"\x01\x00\x02\x00"
+        off = 16 + 16 + len(name)
+        data = MODULE.MAGIC + struct.pack("<HHI", MODULE.VERSION, 1, off)
+        data += struct.pack("<BBBBIII", len(name), 80, 1, 16, 22050, off, len(pcm)) + name + pcm
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "old.asp"
+            pack.write_bytes(data)
+            MODULE.unpack(str(pack), str(Path(tmp) / "out"))
+            self.assertTrue((Path(tmp) / "out" / ("n" * 63 + ".wav")).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

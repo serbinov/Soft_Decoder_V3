@@ -700,12 +700,6 @@ uint16_t func_eval_ex(const func_binding_t *bind, size_t count, uint8_t fn, uint
     return mask;
 }
 
-uint16_t func_eval(const func_binding_t *bind, size_t count, uint8_t fn, uint8_t state,
-                   uint8_t dir, func_eval_cb_t cb, void *ctx)
-{
-    return func_eval_ex(bind, count, fn, state, dir, cb, ctx, NULL, NULL);
-}
-
 uint8_t web_util_voice_volume(uint8_t fn, const uint8_t *cats, bool cats_loaded,
                               uint8_t engine_vol, uint8_t effects_vol)
 {

@@ -10,7 +10,8 @@
 #   2. the ESP-IDF python environment (python -m esptool)
 #
 #   flash_esptool.ps1                 # firmware only (settings/NVS kept)
-#   flash_esptool.ps1 -Sounds         # firmware + sounds
+#   flash_esptool.ps1 -Sounds         # firmware + all sounds from SOUND (.asp pack)
+#   flash_esptool.ps1 -Sounds -SoundDir C:\sounds
 #   flash_esptool.ps1 -Port COM13
 #   flash_esptool.ps1 -Erase          # full chip erase first (wipes NVS)
 #   flash_esptool.ps1 -EraseOnly      # erase the whole internal flash, do not flash
@@ -19,6 +20,7 @@ param(
     [switch]$Sounds,
     [switch]$Erase,
     [switch]$EraseOnly,
+    [string]$SoundDir = "",
     [string]$Port = "",
     [int]$Baud = 921600
 )
@@ -113,8 +115,11 @@ function Test-ReleasePreflight([string]$dir) {
     }
     $tool = Join-Path $PSScriptRoot "tools\release_artifacts.py"
     $python = if ($esptool.kind -eq "py") { $esptool.py } else {
-        $cmd = Get-Command python -ErrorAction SilentlyContinue
-        if ($cmd) { $cmd.Source } else { $null }
+        # Run it once: Windows without Python has a Microsoft Store stub.
+        $cmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $major = ""
+        if ($cmd) { try { $major = & $cmd.Source -c "import sys; print(sys.version_info[0])" 2>$null } catch { } }
+        if ("$major".Trim() -eq "3") { $cmd.Source } else { $null }
     }
     if ($python -and (Test-Path -LiteralPath $tool)) {
         Write-Info "verifying release images..."
@@ -188,13 +193,10 @@ foreach ($k in $files.Keys) {
 }
 try { Test-ReleasePreflight $fwDir } catch { Write-Err $_.Exception.Message; exit 1 }
 if ($Sounds) {
-    # Prefer <repo>\SOUND (Soft_Decoder_V3\SOUND); keep the sibling-of-repo
-    # location as a fallback.
-    $snd = $null
-    foreach ($c in @((Join-Path $repo "SOUND"), (Join-Path (Split-Path $repo -Parent) "SOUND"))) {
-        if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $snd = (Resolve-Path -LiteralPath $c).Path; break }
-    }
-    if (-not $snd) { Write-Err "SOUND folder not found"; exit 1 }
+    # Build the pack before touching the board.
+    . (Join-Path $PSScriptRoot "tools\sound_pack_lib.ps1")
+    $pack = New-SoundPack $repo $SoundDir
+    if (-not $pack) { Write-Err "nothing was flashed"; exit 1 }
 }
 
 $args8 = @("--chip", "esp32s3", "--port", $Port, "--baud", $Baud,
@@ -211,9 +213,9 @@ Write-Ok "firmware flashed and verified"
 if ($Sounds) {
     Write-Info "waiting for app boot..."
     Start-Sleep -Seconds 3
-    Write-Info "uploading sounds (PROV)..."
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "provision_sounds.ps1") -Port $Port -SoundDir $snd
-    if ($LASTEXITCODE -ne 0) { Write-Err "sound upload failed (code $LASTEXITCODE)"; exit $LASTEXITCODE }
+    Write-Info "uploading the sound pack..."
+    $code = Send-SoundPack $repo $Port $pack
+    if ($code -ne 0) { Write-Err "sound upload failed (code $code); the firmware is already flashed"; exit $code }
 }
 
 Write-Ok "DONE"

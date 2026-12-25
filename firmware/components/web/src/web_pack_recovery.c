@@ -31,7 +31,7 @@ bool pack_journal_name_ok(const char *name)
 /* Remove a committed transaction's backup files. Returns true only when the
  * backup directory is gone (or never existed), so the journal can be deleted
  * without losing recovery evidence. */
-bool pack_backup_cleanup(const char *backup_dir, char (*names)[WEB_LIB_NAME_MAX],
+bool pack_backup_cleanup(const char *backup_dir, char (*names)[PACK_JOURNAL_FILE_MAX],
                                 size_t count)
 {
     if (backup_dir == NULL || backup_dir[0] == '\0') return true;
@@ -41,16 +41,21 @@ bool pack_backup_cleanup(const char *backup_dir, char (*names)[WEB_LIB_NAME_MAX]
         if (!pack_journal_name_ok(names[i])) continue;
         snprintf(path, sizeof(path), "%s/%s", backup_dir, names[i]);
         if (remove(path) != 0 && errno != ENOENT) clean = false;
+        web_transfer_wdt_feed(1);
     }
+    snprintf(path, sizeof(path), "%s/" PACK_MANIFEST_NAME, backup_dir);
+    if (remove(path) != 0 && errno != ENOENT) clean = false;
+    snprintf(path, sizeof(path), "%s/" PACK_VOLUMES_NAME, backup_dir);
+    if (remove(path) != 0 && errno != ENOENT) clean = false;
     if (WEB_RMDIR(backup_dir) != 0 && errno != ENOENT) clean = false;
     return clean;
 }
 
 /* Roll a PREPARED transaction back: remove published new files, restore every
- * old file from the backup directory, then reload the pre-pack metadata
- * manifest (it was only rewritten after a confirmed commit). */
+ * old file and the pre-pack manifest from the backup directory, then reload the
+ * metadata from it. */
 static bool pack_name_in_names(const char *name,
-                               char (*names)[WEB_LIB_NAME_MAX], size_t count)
+                               char (*names)[PACK_JOURNAL_FILE_MAX], size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
         if (strcmp(name, names[i]) == 0) return true;
@@ -58,8 +63,20 @@ static bool pack_name_in_names(const char *name,
     return false;
 }
 
+/* Put a saved sidecar back over the live one. No copy means the step that
+ * rewrites it was never reached or an earlier attempt restored it. */
+static bool pack_sidecar_restore(const char *backup_dir, const char *name, const char *live)
+{
+    char copy[224];
+    snprintf(copy, sizeof(copy), "%s/%s", backup_dir, name);
+    struct stat st;
+    if (stat(copy, &st) != 0 || rename(copy, live) == 0) return true;
+    (void)remove(live);
+    return rename(copy, live) == 0;
+}
+
 static bool pack_backup_restore(const char *backup_dir,
-                                char (*old_names)[WEB_LIB_NAME_MAX], size_t old_count,
+                                char (*old_names)[PACK_JOURNAL_FILE_MAX], size_t old_count,
                                 char (*new_names)[PACK_JOURNAL_FILE_MAX], size_t new_count)
 {
     if (backup_dir == NULL || backup_dir[0] == '\0') return true;
@@ -102,10 +119,15 @@ static bool pack_backup_restore(const char *backup_dir,
         }
         if (rename(backup_path, path) != 0) restored = false;
     }
-    if (WEB_RMDIR(backup_dir) != 0 && errno != ENOENT) restored = false;
     if (restored) {
-        /* The manifest still describes the pre-pack library. */
+        /* The live manifest and volumes may already describe the new library. */
+        restored = pack_sidecar_restore(backup_dir, PACK_VOLUMES_NAME, AUDIO_VOL_FILE) &&
+                   pack_sidecar_restore(backup_dir, PACK_MANIFEST_NAME, PACK_MANIFEST_PATH);
+    }
+    if (restored) {
+        /* Before the directory goes: a power loss here repeats the rollback. */
         (void)settings_manifest_load();
+        if (WEB_RMDIR(backup_dir) != 0 && errno != ENOENT) restored = false;
     }
     return restored;
 }
@@ -157,6 +179,7 @@ static void pack_recover_orphan_backups(void)
 static esp_err_t web_recover_pack_journal(void)
 {
     if (!storage_is_mounted()) return ESP_ERR_INVALID_STATE;
+    (void)remove(PACK_MANIFEST_TMP);
     FILE *f = fopen(PACK_JOURNAL_PATH, "rb");
     if (f == NULL) {
         if (errno == ENOENT) {
@@ -169,7 +192,12 @@ static esp_err_t web_recover_pack_journal(void)
     memset(&hdr, 0, sizeof(hdr));
     const size_t prefix = offsetof(pack_journal_hdr_t, old_selection);
     bool ok = fread(&hdr, 1, prefix, f) == prefix;
+    size_t old_record = PACK_JOURNAL_FILE_MAX;
     bool selection_known = ok && memcmp(hdr.magic, PACK_JOURNAL_MAGIC, 8) == 0;
+    if (ok && memcmp(hdr.magic, PACK_JOURNAL_MAGIC_V3, 8) == 0) {
+        selection_known = true;
+        old_record = PACK_JOURNAL_V3_NAME;
+    }
     if (selection_known) {
         ok = fread(&hdr.old_selection, 1, sizeof(hdr) - prefix, f) == sizeof(hdr) - prefix;
     } else {
@@ -179,12 +207,14 @@ static esp_err_t web_recover_pack_journal(void)
          (hdr.phase == PACK_JOURNAL_PREPARED || hdr.phase == PACK_JOURNAL_COMMITTED) &&
          hdr.old_count <= PACK_JOURNAL_MAX_NAMES &&
          hdr.new_count <= PACK_JOURNAL_MAX_NAMES;
-    char (*old_names)[WEB_LIB_NAME_MAX] = NULL;
+    char (*old_names)[PACK_JOURNAL_FILE_MAX] = NULL;
     char (*new_names)[PACK_JOURNAL_FILE_MAX] = NULL;
     if (ok && hdr.old_count != 0U) {
-        old_names = malloc((size_t)hdr.old_count * sizeof(*old_names));
-        ok = old_names != NULL &&
-             fread(old_names, sizeof(*old_names), hdr.old_count, f) == hdr.old_count;
+        old_names = calloc(hdr.old_count, sizeof(*old_names));
+        ok = old_names != NULL;
+        for (uint32_t i = 0; ok && i < hdr.old_count; ++i) {
+            ok = fread(old_names[i], 1, old_record, f) == old_record;
+        }
     }
     if (ok && hdr.new_count != 0U) {
         new_names = malloc((size_t)hdr.new_count * sizeof(*new_names));

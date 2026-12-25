@@ -43,7 +43,10 @@ function ReadUntil([string]$marker, [int]$timeoutMs) {
     $buf = ""
     while ([Environment]::TickCount -lt $deadline) {
         try { $buf += $sp.ReadExisting() } catch { }
-        if ($buf.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) { return $buf }
+        # USB delivers the reply in pieces: wait for the end of the marker's line,
+        # otherwise the last coefficients can be cut off.
+        $at = $buf.IndexOf($marker, [StringComparison]::Ordinal)
+        if ($at -ge 0 -and $buf.IndexOf("`n", $at) -ge 0) { return $buf }
         Start-Sleep -Milliseconds 30
     }
     return $buf

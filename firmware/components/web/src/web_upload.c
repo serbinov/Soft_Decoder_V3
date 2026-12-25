@@ -335,8 +335,7 @@ esp_err_t audio_upload_post(httpd_req_t *req)
     ESP_LOGI(TAG_UPLOAD, "UP: done total=%d", total);
 
     /* Uploads run under maintenance, which inhibits playback. Inspection is
-     * read-only and explicitly allowed while inhibited; audio_validate_wav()
-     * is for callers that must not touch the filesystem during maintenance. */
+     * read-only and explicitly allowed while inhibited. */
     if (audio_inspect_wav(path) != ESP_OK || web_transfer_expired()) {
         (void)remove(path);
         free(tx);

@@ -288,6 +288,44 @@ test('2 & 3. Logic -> Sound Cue -> Output preserves condition, and Logic false p
   assert.ok((chainedBind.flags & 2) !== 0, 'False branch inversion bit (flags & 2) is preserved');
 });
 
+test('2b. Logic blocks in series keep every condition of the output', t => {
+  const { api } = createEditorFixture(t);
+  const p = api.project();
+  const logic = p.mix.blocks.find(b => b.id === 'fan_logic');
+  const v = logic.conds[0].var;
+  const chain = (first, second, cond1, cond2) => {
+    p.mix.links = p.mix.links.filter(l => l.from !== 'fan_logic' && l.from !== 'fan_logic2' && l.to !== 'fan');
+    p.mix.blocks = p.mix.blocks.filter(b => b.id !== 'fan_logic2');
+    Object.assign(logic, first);
+    p.mix.blocks.push(Object.assign({}, logic, { id: 'fan_logic2', join: 'and' }, second));
+    p.mix.links.push({ id: 'ls1', from: 'fan_logic', to: 'fan_logic2', kind: 'after', cond: cond1 });
+    p.mix.links.push({ id: 'ls2', from: 'fan_logic2', to: 'fan', kind: 'bind', cond: cond2 });
+    return api.desiredBindings().filter(b => b.fn === 14 && b.type === 1);
+  };
+  const signed = x => (x << 16) >> 16;
+  const c = (op, value) => ({ var: v, op, value });
+
+  let [b] = chain({ join: 'and', conds: [c(4, 10)] }, { conds: [c(2, 90)] }, 'true', 'true');
+  assert.equal(b.flags, 4 | 8, 'both comparisons, joined with AND');
+  const pairs = [[b.short_ms & 7, signed(b.min_ms)], [(b.short_ms >> 3) & 7, signed(b.fade_ms)]].sort((x, y) => x[1] - y[1]);
+  assert.deepEqual(pairs, [[4, 10], [2, 90]]);
+
+  // A False port inverts only its own comparison.
+  [b] = chain({ join: 'and', conds: [c(4, 10)] }, { conds: [c(2, 90)] }, 'false', 'true');
+  const inverted = [[b.short_ms & 7, signed(b.min_ms)], [(b.short_ms >> 3) & 7, signed(b.fade_ms)]].sort((x, y) => x[1] - y[1]);
+  assert.equal(b.flags, 4 | 8);
+  assert.deepEqual(inverted, [[3, 10], [2, 90]]);
+
+  // Three comparisons, or OR in front of another block, do not fit: no binding, a warning.
+  for (const args of [
+    [{ join: 'and', conds: [c(4, 10), c(2, 90)] }, { conds: [c(1, 50)] }],
+    [{ join: 'or', conds: [c(4, 10), c(2, 90)] }, { conds: [c(4, 10)] }]
+  ]) {
+    assert.equal(chain(...args, 'true', 'true').length, 0, 'the output is not driven with a lost condition');
+    assert.ok(api.validate().diagnostics.some(d => d.id === 'fan' && /двух сравнений|two value comparisons/.test(d.message)));
+  }
+});
+
 test('4 & 5. Control blocks can be renamed in inspector and #vars_editor is removed from right panel', t => {
   const { api, dom } = createEditorFixture(t);
   const p = api.project();

@@ -1,18 +1,18 @@
 # Soft Decoder V3 — ADDITIPUS AURA-X
 
 Прошивка DCC-декодера для моделей железных дорог на ESP32-S3 (ESP-IDF 6.0).
-Версия: **0.38** (`firmware/version.txt`).
+Версия: **0.39** (`firmware/version.txt`).
 
 Полное техническое описание — [`firmware/ARCHITECTURE.md`](firmware/ARCHITECTURE.md).
 Справочник конфигурационных переменных (CV) — [firmware/docs/cv_list.md](firmware/docs/cv_list.md).
+Руководство по настройке через веб-интерфейс (со скриншотами) — [firmware/docs/web_interface.md](firmware/docs/web_interface.md).
 История изменений — [`CHANGELOG.md`](CHANGELOG.md).
 Диагностика и калибровка BEMF — [`firmware/BEMF_DIAGNOSTICS.md`](firmware/BEMF_DIAGNOSTICS.md).
 Актуальные ограничения и открытые вопросы — [`firmware/docs/known_issues.md`](firmware/docs/known_issues.md).
 Совместимость OTA и платформы — [firmware/docs/OTA_COMPATIBILITY.md](firmware/docs/OTA_COMPATIBILITY.md).
 HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/docs/HIL_BOOT_SAFE.md).
-Решения по ревью безопасности — [firmware/docs/review_decisions_2026-11-24.md](firmware/docs/review_decisions_2026-11-24.md).
 Аудит текущего состояния, мёртвого кода и тестов — [firmware/docs/audit_2026-12-19.md](firmware/docs/audit_2026-12-19.md).
-Последний обзор кода и ручное UI-тестирование — [firmware/docs/review_2026-12-18.md](firmware/docs/review_2026-12-18.md), [firmware/docs/manual_ui_test_2026-12-18.md](firmware/docs/manual_ui_test_2026-12-18.md).
+Найденные ошибки и исправления — [firmware/docs/found_errors.md](firmware/docs/found_errors.md).
 
 ## Возможности
 
@@ -85,8 +85,8 @@ HIL-проверка boot-safe — [firmware/docs/HIL_BOOT_SAFE.md](firmware/doc
 - Изменяющие web-запросы принимают Host только IPv4/localhost/`*.local` (защита
   от DNS-rebinding).
 - Wi-Fi: режим точки доступа (SoftAP; по умолчанию без пароля, пока
-  пользователь не задаст) или клиента (STA, опционально с резервной точкой
-  доступа после неудачного подключения); сканирование сетей, мощность
+  пользователь не задаст) или клиента (STA; если внешней сети нет, точка
+  доступа включается сама); сканирование сетей, мощность
   передатчика 5..20 dBm. Встроенный веб-сервер и captive portal (перехват DNS)
   работают в обоих режимах; подробности — `firmware/docs/known_issues.md`.
 
@@ -170,8 +170,15 @@ build_firmware.bat                                  # сборка + публи�
 build_ota_with_sounds.ps1                           # составной OTA (прошивка + звуки)
 ```
 
-Скрипты прошивки/звуков: `flash_firmware_and_sounds.bat`, `provision_sounds.ps1`,
-`flash_standalone.ps1`, `read_bemf.ps1`, `bump_version.bat`.
+Скрипты прошивки/звуков: `flash_firmware_and_sounds.bat`, `provision_pack.ps1`,
+`provision_sounds.ps1`, `flash_standalone.ps1`, `read_bemf.ps1`, `bump_version.bat`.
+`flash_firmware_and_sounds.bat`, `flash_esptool.ps1 -Sounds`,
+`flash_standalone.ps1` и `provision_sounds.ps1` заливают всю папку `SOUND` одним
+пакетом `.asp` (до 560 звуков); другая папка — `-SoundDir`. До 20 WAV
+`provision_sounds.ps1` раскладывает по слотам. Без Python вместо `SOUND` берётся
+готовый `release\ADDITIPUS_sounds.asp`. В один файл OTA помещается не больше
+20 звуков, поэтому при большей папке `build_ota_with_sounds.ps1` готовит два
+файла: прошивку и пакет `.asp`.
 Звуковые скрипты ищут WAV в `<репозиторий>\SOUND`, затем в `..\..\SOUND`; для
 сборки `.asp` используется также `web_flasher\make_sound_pack.ps1`.
 
@@ -255,14 +262,14 @@ powershell -ExecutionPolicy Bypass -File test\coverage.ps1    # покрытие
 CI (`.github/workflows/host-tests.yml`) запускает C-наборы, JS/Python-тесты,
 preview-mock self-check и отдельный job с ASan+UBSan.
 
-Итоговый прогон 2026-12-19 (после аудита): полный host-набор —
+Итоговый прогон 2026-12-25 (версия 0.39): полный host-набор —
 **ALL TEST SUITES PASSED**:
 
-- 20 C-наборов, **1096 Unity-тестов**, 0 ошибок (`test_web` — 305,
-  `test_sound_graph` — 54);
-- `test_web_ui.js` — 47/47, `test_blocks_editor.js` — 85/85,
+- 20 C-наборов, **1173 Unity-теста**, 0 ошибок (`test_web` — 326,
+  `test_sound_graph` — 55);
+- `test_web_ui.js` — 57/57, `test_blocks_editor.js` — 86/86,
   `test_pack_integration.js` — 9/9;
-- 7 Python-наборов — 33 теста, OK; `web_preview/test_mock_pack.py` — PASS
+- 7 Python-наборов — 35 тестов, OK; `web_preview/test_mock_pack.py` — PASS
   (включён в оба runner-скрипта и CI).
 
 Для JS нужен Node.js (проверено с 22.18); без него runner выдаёт предупреждение,
@@ -272,14 +279,12 @@ preview-mock self-check и отдельный job с ASan+UBSan.
 node --test test\test_web_ui.js
 ```
 
-Покрытие (`test\coverage.ps1`, 2026-12-19): **94,9 % (13 390 / 14 108 строк)**;
+Покрытие (`test\coverage.ps1`, 2026-12-25): **95,5 % (13 891 / 14 553 строк)**;
 гейт 93,0 %. Считается как union исполняемых строк first-party исходников
 (`components/` + `main/`), попавших в gcov из всех 20 host-наборов, включая
-real-sync concurrency-наборы. После аудита добавлены тесты на `sound.c` (98,5 %),
-`web_audio_lib.c` (96,4 %), `web_audio_api.c` (95,4 %), восстановление пакетов
-(92,6 %) и ошибки импорта `web_pack.c` (81,9 %). Слабее всего сейчас
-`web_pack.c` — 81,9 %, `web_wifi.c` — 82,7 %, `provision.c` — 84,4 %,
-`track_recover.c` — 87,7 %, `web_http.c` — 88,2 %. Это не покрытие всех ветвей,
+real-sync concurrency-наборы. Слабее всего сейчас
+`web_pack.c` — 84,2 %, `provision.c` — 85,3 %, `web_http.c` — 88,2 %,
+`track_recover.c` — 88,7 %, `web_wifi.c` — 90,4 %. Это не покрытие всех ветвей,
 всего кода или физического поведения устройства; RTOS/аппаратная обвязка в
 host-gcov не входит. См. `ARCHITECTURE.md` §4.4.
 

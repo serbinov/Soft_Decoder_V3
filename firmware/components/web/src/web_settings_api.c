@@ -283,6 +283,12 @@ esp_err_t cv_write_post(httpd_req_t *req)
      * in sync so a later settings_save cannot revert it. */
     if (idx == 63U) {
         web_master_volume_changed(settings_volume_pct_from_cv63(value));
+    } else if (idx == 8U && value == 8U) {
+        /* A factory reset restores the default CV63 too. */
+        uint8_t volume = 0;
+        if (settings_cv_read(63U, &volume) == ESP_OK) {
+            web_master_volume_changed(settings_volume_pct_from_cv63(volume));
+        }
     }
     /* Address / speed-step / consist CVs must take effect immediately (the
      * runtime config is cached inside the DCC decoder, not read per packet).
@@ -333,13 +339,13 @@ esp_err_t wifi_get(httpd_req_t *req)
              "{\"ok\":true,\"mode\":%u,\"role\":%u,\"ap_ssid\":\"%s\",\"ap_password\":\"%s\","
              "\"auto_off_min\":%u,\"status\":\"%s\",\"ap_ip\":\"%s\",\"ap_active\":%u,"
              "\"tx_dbm\":%u,\"tx_min\":%u,\"tx_max\":%u,"
-             "\"sta_enabled\":%u,\"sta_fallback\":%u,\"sta_connected\":%u,\"sta_ssid\":\"%s\","
+             "\"sta_enabled\":%u,\"sta_connected\":%u,\"sta_ssid\":\"%s\","
              "\"sta_ip\":\"%s\",\"sta_rssi\":%d}",
              (unsigned)cfg.wifi_mode, (unsigned)cfg.wifi_role, ap_ssid,
              cfg.ap_password[0] ? "********" : "",
              (unsigned)cfg.auto_off_min, status, cfg.ap_ip, ap_active ? 1U : 0U,
              (unsigned)cfg.wifi_tx_dbm, 5U, 20U,
-             sta_enabled ? 1U : 0U, cfg.sta_fallback ? 1U : 0U,
+             sta_enabled ? 1U : 0U,
              sta_connected ? 1U : 0U, sta_ssid,
              sta_ip, sta_rssi);
     return send_json(req, json);
@@ -401,10 +407,6 @@ esp_err_t wifi_post(httpd_req_t *req)
     }
     /* HTTP is served on the AP interface at fixed port 80; captive portal is always on. */
     parse_u8(query, "auto_off_min", &next.auto_off_min);
-    uint8_t fallback = 0;
-    if (parse_u8(query, "sta_fallback", &fallback)) {
-        next.sta_fallback = fallback ? 1U : 0U;
-    }
     uint8_t role = 0;
     if (parse_u8(query, "role", &role)) {
         if (role > 1U) {
@@ -512,9 +514,6 @@ esp_err_t wifi_sta_post(httpd_req_t *req)
         /* Pressing Connect is an explicit request to be a client, even if the
          * mode radio was not saved yet. */
         next.wifi_role = 1;
-        if (query_has_key(query, "fallback")) {
-            next.sta_fallback = parse_bool(query, "fallback", true) ? 1U : 0U;
-        }
     } else {
         next.sta_enabled = 0;
     }
@@ -522,12 +521,23 @@ esp_err_t wifi_sta_post(httpd_req_t *req)
     if (web_maintenance_begin(false) != ESP_OK) {
         return send_json(req, "{\"ok\":false,\"error\":\"maintenance busy\"}");
     }
+    /* Never drop the only link: the access point must be up before the station
+     * goes down, otherwise the disconnect is refused. */
+    if (!connect && web_wifi_enable_ap_fallback() != ESP_OK) {
+        web_maintenance_end();
+        return send_json(req, "{\"ok\":false,\"error\":\"access point not started\"}");
+    }
     if (web_cfg_save(&next, false) != ESP_OK) {
         web_maintenance_end();
         return send_json(req, "{\"ok\":false,\"error\":\"save failed\"}");
     }
-    esp_err_t err = web_wifi_apply_sta(next.sta_ssid, next.sta_password, connect);
-    web_wifi_set_sta_fallback(next.sta_fallback != 0U);
+    /* The page may be open over the station link itself. Leaving that network
+     * drops the answer, so it is sent before the switch. */
+    bool online = false;
+    web_wifi_sta_status(NULL, 0, NULL, &online, NULL);
+    bool answer_first = !connect || online;
+    esp_err_t err = answer_first ? ESP_OK
+                                 : web_wifi_apply_sta(next.sta_ssid, next.sta_password, true);
     web_maintenance_end();
     if (err != ESP_OK) {
         char json[96];
@@ -538,11 +548,23 @@ esp_err_t wifi_sta_post(httpd_req_t *req)
     }
     web_log_event("Wi-Fi", connect ? "подключение к %s" : "STA отключён",
                   connect ? next.sta_ssid : "");
-    char json[160];
+    char sta_ssid[SETTINGS_SSID_MAX * 2];
+    json_escape(next.sta_ssid, sta_ssid, sizeof(sta_ssid));
+    char ap_ssid[SETTINGS_SSID_MAX * 2];
+    json_escape(next.ap_ssid, ap_ssid, sizeof(ap_ssid));
+    char json[320];
     snprintf(json, sizeof(json),
-             "{\"ok\":true,\"sta_enabled\":%u,\"sta_ssid\":\"%s\"}",
-             next.sta_enabled ? 1U : 0U, next.sta_ssid);
-    return send_json(req, json);
+             "{\"ok\":true,\"sta_enabled\":%u,\"sta_ssid\":\"%s\","
+             "\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\"}",
+             next.sta_enabled ? 1U : 0U, sta_ssid, ap_ssid, next.ap_ip);
+    esp_err_t sent = send_json(req, json);
+    if (answer_first) {
+        vTaskDelay(pdMS_TO_TICKS(300));
+        if (web_wifi_apply_sta(next.sta_ssid, next.sta_password, connect) != ESP_OK) {
+            web_log_event("Wi-Fi", "не удалось подключиться к %s", next.sta_ssid);
+        }
+    }
+    return sent;
 }
 
 esp_err_t wifi_reset_post(httpd_req_t *req)
@@ -561,7 +583,6 @@ esp_err_t wifi_reset_post(httpd_req_t *req)
     next.auto_off_min = 0;
     next.wifi_tx_dbm = 10;
     next.sta_enabled = 0;
-    next.sta_fallback = 1;
     next.sta_ssid[0] = '\0';
     next.sta_password[0] = '\0';
     strncpy(next.ap_ip, AP_IP_DEFAULT, sizeof(next.ap_ip) - 1);
@@ -622,7 +643,7 @@ esp_err_t device_get(httpd_req_t *req)
     /* 32-bit seconds: fits for >100 years. Do NOT use %lld here — newlib nano
      * (CONFIG_NEWLIB_NANO_FORMAT) has no 64-bit printf conversion. */
     uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
-    char json[224];
+    char json[256];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"name\":\"%s\",\"version\":\"" WEB_FW_VERSION "\","
              "\"uptime\":%lu,\"railOffsetMv\":%u}",
@@ -639,7 +660,10 @@ esp_err_t device_post(httpd_req_t *req)
     if (!web_cfg_read(&next)) {
         return send_json(req, "{\"ok\":false,\"error\":\"config busy\"}");
     }
-    if (parse_query(query, "name", buf, sizeof(buf)) && buf[0]) {
+    if (query_has_key(query, "name") && !parse_query(query, "name", buf, sizeof(buf))) {
+        return send_json(req, "{\"ok\":false,\"error\":\"name too long\"}");
+    }
+    if (buf[0]) {
         strncpy(next.device_name, buf, sizeof(next.device_name) - 1);
         next.device_name[sizeof(next.device_name) - 1] = '\0';
         if (web_cfg_save(&next, false) != ESP_OK) {
@@ -660,7 +684,7 @@ esp_err_t device_post(httpd_req_t *req)
     }
     char esc[SETTINGS_NAME_MAX * 2];
     json_escape(next.device_name, esc, sizeof(esc));
-    char json[192];
+    char json[224];
     snprintf(json, sizeof(json), "{\"ok\":true,\"name\":\"%s\",\"railOffsetMv\":%u}",
              esc, (unsigned)next.rail_offset_mv);
     return send_json(req, json);

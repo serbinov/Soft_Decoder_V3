@@ -43,7 +43,6 @@ typedef enum {
 esp_err_t audio_boot_safe(void);
 
 esp_err_t audio_init(void);
-esp_err_t audio_validate_wav(const char *path);
 /* Read-only inspection during graph Apply, after playback is quiescent.
  * Still requires a storage lease; exclusive filesystem maintenance rejects it. */
 esp_err_t audio_inspect_wav(const char *path);

@@ -25,8 +25,6 @@ typedef bool (*dcc_cv_read_cb_t)(uint16_t cv, uint8_t *out_value);
 typedef void (*dcc_reset_cb_t)(void);
 
 esp_err_t dcc_init(void);
-void dcc_set_address(uint16_t addr, bool long_addr);
-void dcc_set_consist(uint8_t address, bool reverse_dir);
 
 /* Re-read CV1/17/18/19/21/22/29 through the registered CV read callback and
  * apply address, speed mode, consist function masks and direction. Call after
@@ -34,6 +32,9 @@ void dcc_set_consist(uint8_t address, bool reverse_dir);
 void dcc_reload_config(void);
 
 void dcc_register_speed_cb(dcc_speed_cb_t cb);
+/* Valid inside the speed callback only: the command was a broadcast stop, not
+ * a speed sent to this locomotive or its consist. */
+bool dcc_speed_is_broadcast(void);
 void dcc_register_function_cb(dcc_function_cb_t cb);
 void dcc_register_cv_write_cb(dcc_cv_write_cb_t cb);
 void dcc_register_cv_read_cb(dcc_cv_read_cb_t cb);

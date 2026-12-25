@@ -6,7 +6,8 @@ rem Usage: flash_firmware_and_sounds.bat [COMx] [erase]
 rem   erase  = full internal-chip erase first (wipes NVS: settings, CVs,
 rem            sound labels, Wi-Fi). Use once when migrating an old layout.
 rem   no arg = keep internal NVS/settings.
-rem Sounds on the external W25Q128 are always (re)written by this script.
+rem Sounds on the external W25Q128 are always (re)written by this script: all WAV
+rem files from SOUND are packed into one .asp container (up to 560 sounds).
 set "PORT="
 set "DO_ERASE=0"
 for %%a in (%*) do (
@@ -37,7 +38,18 @@ if "%DO_ERASE%"=="1" (
 echo  External flash ^(W25Q128/sounds^) is always re-written.
 echo ================================================================
 
-echo [1/2] Building and writing firmware...
+set "SOUND_PACK=%TEMP%\ADDITIPUS_sounds_flash.asp"
+echo [1/3] Packing sounds...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\web_flasher\make_sound_pack.ps1" -Output "%SOUND_PACK%"
+if errorlevel 1 (
+    echo.
+    echo [FAIL] Sound pack build failed. The board was not touched.
+    pause
+    exit /b 1
+)
+
+echo.
+echo [2/3] Building and writing firmware...
 if "%DO_ERASE%"=="1" (
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0idf_build.ps1" -Erase -Flash -Port %PORT%
 ) else (
@@ -51,8 +63,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/2] Uploading sounds (keep the board connected)...
-powershell -ExecutionPolicy Bypass -File "%~dp0provision_sounds.ps1" -Port %PORT%
+echo [3/3] Uploading sounds (keep the board connected)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0provision_pack.ps1" -Port %PORT% -Pack "%SOUND_PACK%"
 if errorlevel 1 (
     echo.
     echo [FAIL] Sound upload failed.

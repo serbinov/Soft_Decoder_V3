@@ -114,6 +114,8 @@ if ($epoch -le 0) {
     $epoch = [int64]([DateTimeOffset]$stamp).ToUnixTimeSeconds()
 }
 $env:SOURCE_DATE_EPOCH = [string]$epoch
+# ESP-IDF refuses to run when the script is started from Git Bash (MSYSTEM set).
+if ($env:MSYSTEM) { Remove-Item Env:MSYSTEM }
 
 Write-Host "ESP-IDF : $idf"
 Write-Host "Tools   : $env:IDF_TOOLS_PATH"

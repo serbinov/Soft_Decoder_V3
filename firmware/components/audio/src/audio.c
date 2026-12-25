@@ -350,14 +350,10 @@ static bool wav_parse(FILE *f, wav_info_t *info, uint32_t *data_start, uint32_t 
     return true;
 }
 
-static esp_err_t validate_wav_file(const char *path, bool allow_inhibited)
+esp_err_t audio_inspect_wav(const char *path)
 {
     if (path == NULL) { return ESP_ERR_INVALID_ARG; }
     if (s_req_mutex != NULL) { xSemaphoreTake(s_req_mutex, portMAX_DELAY); }
-    if (s_inhibited && !allow_inhibited) {
-        if (s_req_mutex != NULL) { xSemaphoreGive(s_req_mutex); }
-        return ESP_ERR_INVALID_STATE;
-    }
     esp_err_t admission = storage_access_begin();
     if (admission != ESP_OK) {
         if (s_req_mutex != NULL) { xSemaphoreGive(s_req_mutex); }
@@ -375,16 +371,6 @@ static esp_err_t validate_wav_file(const char *path, bool allow_inhibited)
     --s_validate_work;
     if (s_req_mutex != NULL) { xSemaphoreGive(s_req_mutex); }
     return f == NULL ? ESP_ERR_NOT_FOUND : (valid ? ESP_OK : ESP_FAIL);
-}
-
-esp_err_t audio_validate_wav(const char *path)
-{
-    return validate_wav_file(path, false);
-}
-
-esp_err_t audio_inspect_wav(const char *path)
-{
-    return validate_wav_file(path, true);
 }
 
 /* Allocate the per-voice mono sample cache on first use. */
@@ -488,8 +474,9 @@ static bool voice_next_sample(voice_state_t *st, int16_t *out)
     }
 }
 
-/* Produce up to `count` mono output samples, adding them into mix[]. */
-static int voice_fill(voice_state_t *st, int16_t *mix, int count)
+/* Produce up to `count` mono output samples, adding them into mix[]. The sum is
+ * deliberately not clamped: the block limiter needs the true peak. */
+static int voice_fill(voice_state_t *st, int32_t *mix, int count)
 {
     /* Smooth the playback rate towards its target once per block so a rate step
      * does not produce an audible click (miniaudio/SoLoud rule: keep the
@@ -519,18 +506,13 @@ static int voice_fill(voice_state_t *st, int16_t *mix, int count)
         float frac = st->pos;
         int32_t s = (int32_t)st->s_cur +
                     (int32_t)((float)(st->s_next - st->s_cur) * frac);
-        int32_t gain = (int32_t)st->volume * (int32_t)s_volume / 100;
-        int32_t out = s * gain / 100;
+        /* Two percentages: 32768 * 100 * 100 fits int32_t, so divide once and
+         * keep quiet voices audible at a low master volume. */
+        int32_t out = s * ((int32_t)st->volume * (int32_t)s_volume) / 10000;
         if (env_step != 0) {
             out = out * (int32_t)st->env / AUDIO_ENV_ONE;
         }
-        int32_t acc = (int32_t)mix[i] + out;
-        if (acc > 32767) {
-            acc = 32767;
-        } else if (acc < -32768) {
-            acc = -32768;
-        }
-        mix[i] = (int16_t)acc;
+        mix[i] += out;
         st->played++;
 
         /* A stop request fades the voice out; close only once silent. */
@@ -630,7 +612,8 @@ static uint32_t s_mix_iter_cap;
 static void mixer_task(void *arg)
 {
     (void)arg;
-    int16_t mix[MIX_BLOCK];
+    static int32_t mix[MIX_BLOCK]; /* one mixer task; keeps its small stack free */
+    int16_t pcm[MIX_BLOCK];
     uint32_t iters = 0;
     while (s_mix_iter_cap == 0U || iters < s_mix_iter_cap) {
         /* Publish in-flight filesystem work before dropping the short request
@@ -718,16 +701,14 @@ static void mixer_task(void *arg)
             int32_t a = s < 0 ? -s : s; /* int32 avoids -32768 abs overflow */
             if (a > peak) { peak = a; }
         }
-        if (peak > 32767) {
-            int32_t gain_q15 = (int32_t)((32767LL << 15) / peak);
-            for (int i = 0; i < MIX_BLOCK; ++i) {
-                mix[i] = (int16_t)(((int32_t)mix[i] * gain_q15) >> 15);
-            }
+        int32_t gain_q15 = peak > 32767 ? (int32_t)((32767LL << 15) / peak) : 1 << 15;
+        for (int i = 0; i < MIX_BLOCK; ++i) {
+            pcm[i] = (int16_t)(((int64_t)mix[i] * gain_q15) >> 15);
         }
         size_t written = 0;
-        esp_err_t werr = i2s_channel_write(s_tx, mix, sizeof(mix), &written,
+        esp_err_t werr = i2s_channel_write(s_tx, pcm, sizeof(pcm), &written,
                                            pdMS_TO_TICKS(1000));
-        if (werr != ESP_OK || written != sizeof(mix)) {
+        if (werr != ESP_OK || written != sizeof(pcm)) {
             if (s_i2s_error_streak < UINT32_MAX) { ++s_i2s_error_streak; }
             uint32_t backoff = s_i2s_backoff_ms;
             if (backoff == 0U) {
@@ -743,7 +724,7 @@ static void mixer_task(void *arg)
             if (s_i2s_error_streak == 1U || (s_i2s_error_streak % 50U) == 0U) {
                 ESP_LOGW(TAG, "I2S write failed (%s, %u/%u bytes), backing off %u ms",
                          esp_err_to_name(werr), (unsigned)written,
-                         (unsigned)sizeof(mix), (unsigned)backoff);
+                         (unsigned)sizeof(pcm), (unsigned)backoff);
             }
             vTaskDelay(pdMS_TO_TICKS(backoff));
         } else if (s_i2s_error_streak != 0U) {

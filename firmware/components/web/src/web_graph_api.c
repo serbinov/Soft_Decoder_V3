@@ -110,6 +110,9 @@ esp_err_t graph_projects_get(httpd_req_t *req)
     if (items == NULL || json == NULL) { free(items); free(json); return graph_result_error(req, ESP_ERR_NO_MEM); }
     size_t count = 0, used = 0;
     esp_err_t err = sg_store_list(items, SG_STORE_MAX_PROJECTS, &count);
+    /* More projects than fit (saved by an older firmware): show the full page
+     * so the user can delete some instead of getting no list at all. */
+    if (err == ESP_ERR_INVALID_SIZE && count == SG_STORE_MAX_PROJECTS) err = ESP_OK;
     if (err == ESP_OK) {
         buf_appendf(json, 32768U, &used, "{\"ok\":true,\"projects\":[");
         for (size_t i = 0; i < count; ++i) {
@@ -238,7 +241,7 @@ esp_err_t graph_save_post(httpd_req_t *req)
                           : sg_store_save(id, expected, json, req->content_len, &revision, &diag);
     free(json);
     if (err == ESP_ERR_INVALID_ARG && diag.message[0]) return graph_diagnostic_response(req, &diag, false);
-    if (err == ESP_ERR_INVALID_STATE && diag.message[0]) return graph_error(req, "409 Conflict", diag.message);
+    if ((err == ESP_ERR_INVALID_STATE || err == ESP_ERR_INVALID_SIZE) && diag.message[0]) return graph_error(req, "409 Conflict", diag.message);
     if (err != ESP_OK) return graph_result_error(req, err);
     char result[64];
     snprintf(result, sizeof(result), "{\"ok\":true,\"revision\":%lu}", (unsigned long)revision);

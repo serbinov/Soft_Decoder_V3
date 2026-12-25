@@ -5,7 +5,7 @@
 периферии и памяти, список задач, компоненты и их взаимодействие, настройки,
 REST API и ресурсы.
 
-Версия прошивки: **0.38** (`version.txt` — единственный источник; попадает в
+Версия прошивки: **0.39** (`version.txt` — единственный источник; попадает в
 веб-страницу, CV7 и OTA-образ).
 Целевой чип: `esp32-s3` (плата ESP32-S3-DevKitC-1), фреймворк ESP-IDF
 `6.0`. Язык: C (C11), без C++.
@@ -52,6 +52,8 @@ DCC-декодер для модели железной дороги с:
 
 - Brownout-детектор ESP-IDF включён (уровень 7). При просадке питания на
   старте двигателя в логе будет `BROWNOUT` в `esp_reset_reason()`.
+  После такого сброса движение запрещено, пока локомотиву не дадут скорость 0
+  (со станции или из веба). Команда станции «стоп всем» запрет не снимает.
 - Аппаратная защита по току: `PIN_CURRENT_SENSE` (GPIO7) — вход внешнего
   компаратора; **кодом не читается** (защита чисто аппаратная).
 - Core dump включён в отдельный раздел (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`).
@@ -65,7 +67,7 @@ DCC-декодер для модели железной дороги с:
   UART0 и внешней NOR не трогаются. Остаточное high-Z окно — только ROM
   (~20–40 мс), закрывается внешними pull-down. Соответствие маски и
   `pinmap.h` проверяет `test/test_boot_safe_pins.py`.
-  Подробности решений и HIL-процедура: docs/review_decisions_2026-11-24.md, docs/HIL_BOOT_SAFE.md.
+  HIL-процедура: docs/HIL_BOOT_SAFE.md.
 - Power management выключен: light sleep «усыплял» бы радио AP
   (загрузка падала до ~2 КБ/с), см. `sdkconfig.defaults`.
 
@@ -221,9 +223,9 @@ idf.py size                         # размер образа
 
 | Скрипт | Назначение |
 |---|---|
-| `flash_firmware_and_sounds.bat [COMx] [erase]` | Прошивка + заливка звуков на внешнюю NOR (внешняя NOR всегда стирается; `erase` дополнительно чистит внутреннюю flash/NVS) |
-| `build_ota_with_sounds.ps1` | Сборка составного OTA-контейнера (прошивка + звуки) |
-| `provision_sounds.ps1` | Заливка звуков по UART (протокол провижининга) |
+| `flash_firmware_and_sounds.bat [COMx] [erase]` | Прошивка + заливка всей папки `SOUND` пакетом `.asp` на внешнюю NOR (внешняя NOR всегда стирается; `erase` дополнительно чистит внутреннюю flash/NVS) |
+| `build_ota_with_sounds.ps1` | Сборка составного OTA-контейнера (прошивка + до 20 звуков); при большей папке — прошивка и пакет `.asp` двумя файлами |
+| `provision_sounds.ps1` | Заливка звуков по UART: до 20 — по слотам, больше — пакетом `.asp` |
 | `read_bemf.ps1` | Чтение коэффициентов BEMF по UART, опц. запись в `bemf_cal_base.h` |
 | `bump_version.bat` / `tools/bump_version.ps1` | Инкремент версии в `version.txt` |
 
@@ -289,18 +291,18 @@ powershell -ExecutionPolicy Bypass -File test\coverage.ps1 -Only test_web
 `test_release_artifacts`, `test_pack_crypto`, `test_dcc28_sound_parity`,
 `test_boot_safe_pins`, `test_ota_compat`), а также
 `web_preview/test_mock_pack.py`.
-Итог 2026-12-19 (после аудита): **1096 C-тестов (20 наборов) PASSED**;
-Node — **141 тест** (47 web UI, 85 block editor, 9 pack integration), Python —
-**33 теста** в семи наборах, preview-mock self-check — PASS. Всего 1270
+Итог 2026-12-25 (версия 0.39): **1173 C-теста (20 наборов) PASSED**;
+Node — **152 теста** (57 web UI, 86 block editor, 9 pack integration), Python —
+**35 тестов** в семи наборах, preview-mock self-check — PASS. Всего 1360
 автотестов, плюс preview self-check.
 
-Покрытие (`test\coverage.ps1`, gcov, union по строкам, 2026-12-19): **94,9 % —
-13390 из 14108 исполняемых строк** first-party исходников, попавших в host-сборки.
+Покрытие (`test\coverage.ps1`, gcov, union по строкам, 2026-12-25): **95,5 % —
+13891 из 14553 исполняемых строк** first-party исходников, попавших в host-сборки.
 Скрипт обходит все 20 C-наборов, включая `test_concurrency` и
 `test_motor_concurrency` (они собираются с `-DMOCK_FREERTOS_REAL_SYNC`).
-Слабее всего покрыты `web_pack.c` (81,9 %), `web_wifi.c` (82,7 %),
-`provision.c` (84,4 %), `track_recover.c` (87,7 %), `web_http.c` (88,2 %);
-после добавления тестов `sound.c` — 98,5 %, `web_audio_lib.c` — 96,4 %,
+Слабее всего покрыты `web_pack.c` (84,2 %), `provision.c` (85,3 %),
+`web_http.c` (88,2 %), `track_recover.c` (88,7 %), `web_wifi.c` (90,4 %);
+`sound.c` — 98,5 %, `web_audio_lib.c` — 96,4 %,
 `web_audio_api.c` — 95,4 %. Исходники, не включённые в эти сборки
 (RTOS/аппаратная обвязка), в отчёт не входят; показатель не означает покрытие
 всех ветвей или аппаратного поведения.
@@ -439,10 +441,11 @@ firmware/
 - Файлы: `src/dcc.c`, `include/dcc.h`.
 - Роль: разбор DCC из полупериодов. ISR level-3 на GPIO9 кладёт длительности
   полупериодов в очередь (256); задача `dcc_task` (CPU1, prio 10) собирает
-  пакеты: адресация, скорость 14/28/128, функции F0..F28, Service Mode
+  пакеты: адресация, скорость 14/28/128 (28 ступеней по S-9.2: коды 0–1 стоп,
+  2–3 e-stop, 4–31 ступени 1–28), функции F0..F28, Service Mode
   (Direct/Bit), Ops Mode, consist CV19, broadcast reset/estop, таймаут по CV11.
   Наружу — колбэки (скорость, функция, запись/чтение CV, reset).
-- API: `dcc_init`, `dcc_set_address/speed_step_mode/consist`, `dcc_reload_config`,
+- API: `dcc_init`, `dcc_reload_config`,
   `dcc_register_*_cb`, `dcc_last_packet_us`, `dcc_service_ack`.
 - Зависимости: `esp_driver_gpio esp_timer pinmap`.
 - Задачи: **`dcc`**, стек 8192, prio 10, ядро 1; **`dcc_ack`**, стек 2048,
@@ -456,7 +459,7 @@ firmware/
   базовый ШИМ всегда считается open-loop, а измерение ЭДС лишь добавляет
   ограниченную поправку при наличии сохранённой калибровочной кривой.
   Нет кривой, нет rail или датчик молчит — мотор продолжает ехать по CV-кривой.
-- API: `motor_init`, `motor_set_speed`, `motor_stop`, `motor_get_status`,
+- API: `motor_init`, `motor_set_speed`, `motor_emergency_stop`, `motor_get_status`,
   `motor_set_rail_voltage_mv`, `motor_bemf_lock/unlock`,
   `motor_bemf_cal_*`, `motor_set/get_bemf_enabled`, `motor_bemf_diag`,
   `motor_bemf_adc_dump_checked`, `motor_bemf_coast_read`.
@@ -482,7 +485,7 @@ firmware/
   ресемплируются, суммируются с громкостями и ограничиваются. Открытие/закрытие
   файлов — только в задаче микшера через очередь запросов под мьютексом.
 - API: `audio_init`, `audio_voice_play/stop`, `audio_stop_all`,
-  `audio_set/get_volume`, `audio_is_playing`, `audio_validate_wav`,
+  `audio_set/get_volume`, `audio_is_playing`, `audio_inspect_wav`,
   `audio_voice_alloc/play/release_owned`, `audio_voice_get_state/completion`,
   `audio_voice_set_rate_owned` (permille 500..3000). Голос 19 зарезервирован под
   звуковой движок, голос 18 — под SELFTEST/HIL; эффектам доступны голоса 0..17.
@@ -600,9 +603,10 @@ firmware/
   `settings_cv_*`; reset/e-stop → немедленный coast. Hard Reset меняет только
   CV19/29/31/32. Service/long Ops writes подтверждаются по правилам NMRA.
   В режиме «Веб» колбэки скорости/функций игнорируются.
-- Задача **`safety`**, стек 3072, prio 6, период 10 мс: heartbeat и CV11 только
-  в фактически активном DCC. Никаких NVS/FS операций. CONTROL, SAFETY и
-  DCC_TIMEOUT имеют независимые inhibit-флаги; stall сохраняет запрет до restart.
+- Задача **`safety`**, стек 3072, prio 6, период 10 мс: heartbeat и CV11.
+  CV11 не действует на DC, если он разрешён (CV29, бит 2) или если DCC после
+  включения ещё не было; пропажа DCC при запрещённом DC останавливает мотор. Никаких NVS/FS операций. CONTROL, SAFETY,
+  DCC_TIMEOUT и ESTOP имеют независимые inhibit-флаги; stall сохраняет запрет до restart.
 - Задача **`settings`**, стек 4096, prio 3, период 100 мс: persistence и
   отложенное гашение функций. Threshold 200 мс не является аппаратной
   гарантией latency: нужны замеры планировщика и cache/flash пауз.
@@ -692,14 +696,14 @@ flowchart TD
 | `ap_ssid` / `ap_pass` / `ap_ip` | str | Точка доступа (по умолчанию `ADDITIPUS AURA-X`, `192.168.100.1`) |
 | `auto_off` | u8 | автовыключение AP, мин (0=выкл) |
 | `txp` | u8 | мощность передатчика Wi-Fi, 5..20 dBm (по умолчанию 10) |
-| `sta_on` / `sta_fb` | u8 | STA включён / резервная AP после неудачного подключения |
+| `sta_on` | u8 | STA включён (прежний ключ `sta_fb` больше не читается) |
 | `sta_ssid` / `sta_pass` | str | параметры внешней сети |
 | `mvol` / `evol` / `fvol` | u8 | громкости: общая/двигатель/эффекты, 0..100 % |
 | `cv63x` | u8 | точное значение CV63 (0..255), синхронизируется с `mvol` |
 | `slot` | u8 | активный звуковой слот |
 | `csrc` | u8 | 0=рельсы, 1=веб |
 | `rail_off` | u16 | поправка показываемого напряжения рельсов, мВ (0..5000) |
-| `dev_name` | str | имя устройства |
+| `dev_name` | str | имя устройства, до 64 байт (32 русские буквы) |
 | `cv_record` | blob 523 Б | versioned header + CV 1..512 + CRC32, одна запись |
 | `cv` | blob 513 Б | legacy CV, чтение при миграции |
 | `cv_crc` | u32 | legacy FNV-1a для `cv`, не CRC32 |
@@ -770,10 +774,11 @@ flowchart TD
 ## 10. Веб-интерфейс и REST API
 
 - Страница — единый `web_ui.html`, отдаётся на `GET /` (сгенерирована в
-  `web_html.h`).
+  `web_html.h`). Пользовательское руководство со скриншотами —
+  [docs/web_interface.md](docs/web_interface.md).
 - Wi-Fi: SSID/пароль/адрес точки доступа настраиваются, канал выбирается сканом;
-  режим клиента (STA) подключается к внешней сети, опционально с резервной AP
-  после неудачной попытки; captive portal — DNS-хайджек (все имена → адрес AP)
+  режим клиента (STA) подключается к внешней сети; без адреса в ней 30 с
+  (или если сеть не задана) всегда включается AP; captive portal — DNS-хайджек (все имена → адрес AP)
   и 404→302.
 - Опрос статуса страницей — раз в 3 с; журнал событий — `GET /api/log`.
 - Звук: два пункта меню (`Миксы`, `Звуковые схемы`) открывают один редактор
@@ -808,7 +813,7 @@ flowchart TD
 | GET/POST | `/api/bemf/use` | включение замкнутого контура BEMF |
 | GET/POST | `/api/motor` | скорость/направление мотора |
 | POST | `/api/motor/duty` | bench-тест сырого ШИМ на ограниченное время |
-| POST | `/api/emergency` | аварийный останов |
+| POST | `/api/emergency` | аварийный останов; держится (`MOTOR_INHIBIT_ESTOP`), пока активный регулятор не поставят на 0 |
 | GET | `/api/functions` | состояния F0..F28 |
 | POST | `/api/function` | включить/выключить функцию |
 | POST | `/api/aux/effect` | эффект/PWM AUX-выхода |
@@ -845,14 +850,14 @@ flowchart TD
 | GET/POST | `/api/wifi` | параметры AP/клиента, TX power |
 | GET | `/api/wifi/scan` | сканирование сетей |
 | POST | `/api/wifi/tx` | мощность передатчика 5..20 dBm |
-| POST | `/api/wifi/sta` | подключение/отключение внешней сети |
+| POST | `/api/wifi/sta` | подключение/отключение внешней сети; если декодер уже в сети, ответ уходит до переключения |
 | POST | `/api/wifi/reset` | сброс Wi-Fi |
 | POST | `/api/reset` | полный заводской сброс |
 | GET/POST | `/api/device` | имя/инфо устройства (имя, версия, аптайм) |
 | GET | `/api/storage` | свободное место |
 | POST | `/api/ota/update` | OTA (firmware или контейнер fw+звуки) |
 | GET | `/api/task-inputs` | диагностика входов |
-| GET | `/api/log` | журнал событий |
+| GET | `/api/log` | журнал событий; `boot` — номер запуска, при его смене нумерация начинается заново |
 | GET | `/api/clientlog` | лог клиента |
 | GET | `/progress` (порт 81) | прогресс загрузки |
 
@@ -873,9 +878,14 @@ flowchart TD
 1. **Целевая скорость** задаётся `motor_set_speed()` (0..126).
 2. **Разгон/торможение** CV3/CV4 (0 = мгновенно) — `s_ramp_acc`.
 3. **Кривая ШИМ** `speed_duty()`; при валидной калибровочной таблице duty она
-   используется как feed-forward.
-   - если CV29 бит 4 — таблица CV67..94 (линейная интерполяция 28 точек),
-     значения используются как заданы;
+   используется как feed-forward. Предел CV5 (или CV94) и подстройка CV66/95
+   действуют и поверх таблицы: предел сжимает всю шкалу скоростей, цель PID
+   сдвигается вместе с duty. CV2 и CV6 после калибровки не действуют;
+   таблица CV67..94 действует как задана, калибровка даёт для неё цель PID.
+   Без таблицы цель PID (кривая `BEMF_CAL_BASE`) тоже масштабируется по CV5/CV94
+   и CV66/95, `curve_target_scale()`.
+   - если CV29 бит 4 — таблица CV67..94 (CV67 — ступень 1, CV94 — ступень 28,
+     между ними линейная интерполяция), значения используются как заданы;
    - иначе Vstart/Vmid/Vhigh (CV2/CV5/CV6), порядок принудительно
      `Vstart ≤ Vmid ≤ Vhigh`; на ступенях 1..5 duty не ниже 40/1023
      (`MOTOR_CREEP_MIN_DUTY`), чтобы малые скорости реально трогали мотор.
@@ -902,7 +912,7 @@ flowchart TD
    - валидный сигнал фильтруется IIR (α=0.05 при duty<400, иначе 0.08); контур
      считается захваченным после 3 валидных выборок подряд;
    - цель = `rail·s_cal_frac_table[speed]/1024`. Ошибка подаётся на PI(D)
-     (Kp/Ki/Kd из CV54/55/56), интервал тика нормируется (0.5…2 от 10 мс),
+     (Kp/Ki/Kd из CV54/55/56, новые значения действуют сразу), интервал тика нормируется (0.5…2 от 10 мс),
      интегратор ограничен, поправка ограничена 50 % базового duty в пределах
      32…260 отсчётов; есть зона нечувствительности с гистерезисом и прогрев
      400 тиков на малом ходу. Итог: `duty = duty_base + corr`;
@@ -919,7 +929,8 @@ flowchart TD
      только 200/500/1000/2000 мкс.
    - Свип сырым ШИМ от 5 % до 95 % шагом 5 % (старт не ниже CV2): на каждом шаге
      2 с привода, затем 3 замера BEMF с интервалом 100 мс через калибровочное
-     окно (41 пара, медиана). Vmax (CV5/CV94) не учитывается — свип идёт до 95 %.
+     окно (41 пара, медиана). CV5, CV6 и таблица CV67..94 не учитываются: свип идёт до 95 %,
+     точки раскладываются на полную шкалу `cal_reference_duty()`.
    - Первый шаг с валидным сигналом — нижняя опора (скорость 1); верхняя —
      сглаженный максимум (не ниже 85 % rail; потолок датчика 90 % rail).
      Точки сглаживаются и приводятся к монотонным, до 16 точек, скорость 1..126.
@@ -959,7 +970,7 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 - Громкость голоса = общая × (двигатель/эффекты) по категории слота.
 - Скорость воспроизведения на голос — `audio_voice_set_rate_owned()` (permille,
   500..3000), сглаживается с ресемплером; на старте/стопе — анти-щёлчок фейд.
-- Файлы: `/userdata/audio/*.wav`; поддержка PCM16 в `audio_validate_wav()`.
+- Файлы: `/userdata/audio/*.wav`; поддержка PCM16 проверяет `audio_inspect_wav()`.
 
 ---
 
@@ -1013,8 +1024,10 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
   После подтверждения закрывается admission, ожидаются bounded quiescence
   и file leases. Timeout отменяет форматирование. Firmware boot выбирается
   только после `DONE`, WAV validation и успешной записи metadata.
-  Скрипты: `provision_sounds.ps1` (PUT, до 20 слотов), `provision_pack.ps1`
-  (PACK, полный `.asp`), обёртка `flash_firmware_and_sounds.bat`.
+  Скрипты: `provision_sounds.ps1` (PUT до 20 слотов, больше — PACK),
+  `provision_pack.ps1` (PACK, полный `.asp`), обёртка
+  `flash_firmware_and_sounds.bat`; общая сборка пакета —
+  `tools/sound_pack_lib.ps1`.
 - **Полное стирание чипов**: команда `WIPECHIP` (перед проверкой `WIPE`, у них
   общий префикс) вызывает `storage_erase_chip()` и стирает **все** блоки
   физической внешней NOR по 64 КиБ с `ERASE-PROGRESS` и кормлением task
@@ -1083,25 +1096,24 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 
 ## 17. Использование ресурсов
 
-### 17.1 Текущие размеры (0.38, `release/manifest.json`)
+### 17.1 Текущие размеры (0.39, `release/manifest.json`)
 
 | Параметр | Значение |
 |---|---|
 | `bootloader.bin` | 21 200 Б |
 | `partitions.bin` | 3 072 Б |
 | `ota_data_initial.bin` | 8 192 Б |
-| `firmware.bin` (`soft_decoder_v3.bin`, application) | 1 499 072 Б (`0x16DFC0`) |
+| `firmware.bin` (`soft_decoder_v3.bin`, application) | 1 500 288 Б (`0x16E480`) |
 | OTA-слот приложения | 1 966 080 Б (`0x1E0000`) |
-| Свободно в слоте | 467 008 Б (23,8 %) |
+| Свободно в слоте | 465 792 Б (23,7 %) |
 
-Источник размеров — `release/manifest.json` (schema 1, version 0.38); таблица
+Источник размеров — `release/manifest.json` (schema 1, version 0.39); таблица
 не дублирует ручные значения. Детальная разбивка по компонентам, секциям и
 стекам — в `build/soft_decoder_v3.map` после сборки и `idf.py size-components`.
 
-После аудита 2026-12-19 артефакты `release/` v0.38 пересобраны через
-`build_firmware.bat` и проверены `release_artifacts.py verify`; размеры в
-таблице соответствуют текущему `manifest.json`. Ход проверок — в
-`docs/audit_2026-12-19.md`.
+Артефакты `release/` v0.39 проверены `release_artifacts.py verify`; размеры в
+таблице соответствуют текущему `manifest.json`. Исправления версии — в
+`docs/found_errors.md`.
 
 ### 17.2 Куда смотреть при росте ресурсов
 
@@ -1131,8 +1143,8 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
 
 **Ограничения/риски:**
 
-- Текущая опубликованная сборка v0.38 — 1 499 072 Б (76,2 % OTA-слота
-  `0x1e0000`, свободно 467 008 Б / 23,8 %, см. §17.1). Рост кода и рабочих
+- Текущая опубликованная сборка v0.39 — 1 500 288 Б (76,3 % OTA-слота
+  `0x1e0000`, свободно 465 792 Б / 23,7 %, см. §17.1). Рост кода и рабочих
   буферов требует повторного size/heap контроля; release-артефакты нужно
   пересобирать после изменений.
 - **PSRAM включена** (2 МБ heap); крупные буферы могут уходить в неё, но не все
@@ -1143,7 +1155,7 @@ corr, pid_ok, target), `BEMF-ADC`, `BEMF-COAST`, `BEMF-TEST <spd> [rev]`.
   только по USB — OTA её не обновляет. Обычная прошивка по USB (`idf_build.ps1
   -Flash`) таблицу перезапишет; полная очистка (`-Erase`) нужна лишь раз при
   переходе со старой разметки.
-- Wi-Fi — точка доступа или клиент (STA с опциональной резервной AP); один
+- Wi-Fi — точка доступа или клиент (STA, при потере сети сама включается AP); один
   клиент AP, power management выключен, TX power 5..20 dBm.
 - DCC ISR level-3 на CPU1 — при переносе задач с ядра 1 возможны конфликты по
   приоритету/латентности.

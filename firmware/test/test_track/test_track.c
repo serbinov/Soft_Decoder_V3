@@ -57,6 +57,7 @@ static int64_t g_signal_us, g_addressed_us;
 static bool g_signal_static;
 static uint32_t g_source_generation;
 static bool g_rails_locked;
+static bool g_lease_busy; /* control mutex timeout, source unchanged */
 static int64_t g_settings_delay_us, g_lease_delay_us, g_adc_delay_us;
 
 int64_t dcc_last_signal_packet_us(void) { return g_signal_us; }
@@ -66,7 +67,7 @@ bool dcc_signal_is_static(uint32_t min_us) { (void)min_us; return g_signal_stati
 bool web_control_rails_begin(uint32_t *generation)
 {
     mock_timer_now_us += g_lease_delay_us;
-    if (!g_web_rails) return false;
+    if (!g_web_rails || g_lease_busy) return false;
     g_rails_locked = true;
     *generation = g_source_generation;
     return true;
@@ -114,11 +115,16 @@ esp_err_t motor_set_speed(uint8_t speed128, bool forward)
     return g_speed_result;
 }
 
-void motor_stop(void)
-{
-    g_motor_stopped = true;
-}
 void motor_emergency_stop(void) { g_motor_stopped = true; }
+static bool g_estop;
+bool motor_estop_latched(void) { return g_estop; }
+esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited)
+{
+    TEST_ASSERT_EQUAL_INT(MOTOR_INHIBIT_ESTOP, reason);
+    g_estop = inhibited;
+    return ESP_OK;
+}
+void web_log_event(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }
 
 esp_err_t motor_set_rail_voltage_mv(uint32_t rail_mv)
 {
@@ -187,10 +193,13 @@ void setUp(void)
     s_rail_sample_us = 0;
     s_dcc_motor_owned = false;
     s_dc_generation = 0;
+    g_estop = false;
+    s_estop_zero_samples = 0;
     g_signal_us = g_addressed_us = 0;
     g_signal_static = true;
     g_source_generation = 1;
     g_rails_locked = false;
+    g_lease_busy = false;
     g_settings_delay_us = g_lease_delay_us = g_adc_delay_us = 0;
     mock_timer_now_us = 50000;
 }
@@ -542,6 +551,85 @@ static void test_failed_dc_command_stops_previous_dc_owner(void)
     TEST_ASSERT_FALSE(g_rails_locked);
 }
 
+/* ---- audit 2026-12-24 regressions ---- */
+
+/* A busy control mutex (an HTTP handler holds it) is not a source change: the
+ * stop owed when DC disappears must still be issued on the next iteration. */
+static void test_dc_exit_stop_survives_busy_control_lease(void)
+{
+    g_cv[29] = 0x06;
+    g_web_rails = true;
+    mock_adc_raw[PIN_RAIL_SENSE - 1] = 1500;
+    bool wd = false;
+    settle_dc(&wd);
+    TEST_ASSERT_TRUE(wd);
+
+    g_signal_static = false; /* DC -> DCC */
+    g_lease_busy = true;
+    track_adc_step(&wd);
+    TEST_ASSERT_TRUE(web_control_is_rails());
+    g_lease_busy = false;
+    track_adc_step(&wd);
+    TEST_ASSERT_TRUE(g_motor_stopped);
+}
+
+static void dc_steps(bool *wd, unsigned n)
+{
+    while (n-- > 0U) {
+        track_adc_step(wd);
+        mock_timer_now_us += 50000;
+    }
+}
+
+/* DC: the web emergency stop is held until the rail stays at zero for 0.5 s. */
+static void test_estop_latch_held_until_dc_rail_zero(void)
+{
+    g_cv[29] = 0x06;
+    g_web_rails = true;
+    mock_adc_raw[PIN_RAIL_SENSE - 1] = 1500;
+    bool wd = false;
+    settle_dc(&wd);
+    TEST_ASSERT_TRUE(wd);
+
+    g_estop = true;
+    uint32_t commands = g_speed_calls;
+    dc_steps(&wd, 30);
+    TEST_ASSERT_TRUE(g_estop);
+    TEST_ASSERT_EQUAL_UINT32(commands, g_speed_calls);
+
+    /* A short dip does not count, and does not accumulate. */
+    for (int i = 0; i < 3; ++i) {
+        mock_adc_raw[PIN_RAIL_SENSE - 1] = 0;
+        dc_steps(&wd, DC_ESTOP_ZERO_SAMPLES - 1U);
+        mock_adc_raw[PIN_RAIL_SENSE - 1] = 1500;
+        dc_steps(&wd, 1);
+    }
+    TEST_ASSERT_TRUE(g_estop);
+
+    mock_adc_raw[PIN_RAIL_SENSE - 1] = 0;
+    dc_steps(&wd, DC_ESTOP_ZERO_SAMPLES);
+    TEST_ASSERT_FALSE(g_estop);
+    mock_adc_raw[PIN_RAIL_SENSE - 1] = 1500;
+    dc_steps(&wd, 1);
+    TEST_ASSERT_TRUE(wd);
+    TEST_ASSERT_TRUE(g_last_speed > 0U);
+}
+
+/* Under DCC a dead rail is a dropout: the station will resume the old speed. */
+static void test_estop_latch_survives_dcc_dropout(void)
+{
+    g_cv[29] = 0x06;
+    g_web_rails = true;
+    g_estop = true;
+    track_note_dcc_motor_command();
+    mock_adc_raw[PIN_RAIL_SENSE - 1] = 0;
+    bool wd = false;
+    settle_dc(&wd);
+    TEST_ASSERT_TRUE(track_is_dc_mode());
+    dc_steps(&wd, 3U * DC_ESTOP_ZERO_SAMPLES);
+    TEST_ASSERT_TRUE(g_estop);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -571,5 +659,8 @@ int main(void)
     RUN_TEST(test_rail_age_rechecked_after_source_wait);
     RUN_TEST(test_successful_sample_timestamp_is_acquisition_time);
     RUN_TEST(test_failed_dc_command_stops_previous_dc_owner);
+    RUN_TEST(test_dc_exit_stop_survives_busy_control_lease);
+    RUN_TEST(test_estop_latch_held_until_dc_rail_zero);
+    RUN_TEST(test_estop_latch_survives_dcc_dropout);
     return UNITY_END();
 }

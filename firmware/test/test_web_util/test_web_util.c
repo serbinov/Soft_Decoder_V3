@@ -592,10 +592,10 @@ static void test_func_eval_outputs(void)
 
     s_cb_calls = 0;
     TEST_ASSERT_EQUAL_UINT16((uint16_t)(1U << 2),
-                             func_eval(b, 3, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL));
+                             func_eval_ex(b, 3, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL, NULL, NULL));
     TEST_ASSERT_EQUAL_INT(0, s_cb_calls);
-    TEST_ASSERT_EQUAL_UINT16(0, func_eval(b, 3, 2, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL));
-    TEST_ASSERT_EQUAL_UINT16(0, func_eval(NULL, 3, 1, 0, 0, eval_cb, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0, func_eval_ex(b, 3, 2, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0, func_eval_ex(NULL, 3, 1, 0, 0, eval_cb, NULL, NULL, NULL));
 }
 
 static void test_func_eval_dir_state_gates(void)
@@ -609,13 +609,13 @@ static void test_func_eval_dir_state_gates(void)
     b[0].dir = FUNC_DIR_FWD;
     b[0].state = FUNC_STATE_MOVING;
 
-    TEST_ASSERT_EQUAL_UINT16(1U, func_eval(b, 1, 1, FUNC_STATE_MOVING, FUNC_DIR_FWD, NULL, NULL));
-    TEST_ASSERT_EQUAL_UINT16(0U, func_eval(b, 1, 1, FUNC_STATE_STOPPED, FUNC_DIR_FWD, NULL, NULL));
-    TEST_ASSERT_EQUAL_UINT16(0U, func_eval(b, 1, 1, FUNC_STATE_MOVING, FUNC_DIR_REV, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(1U, func_eval_ex(b, 1, 1, FUNC_STATE_MOVING, FUNC_DIR_FWD, NULL, NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0U, func_eval_ex(b, 1, 1, FUNC_STATE_STOPPED, FUNC_DIR_FWD, NULL, NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0U, func_eval_ex(b, 1, 1, FUNC_STATE_MOVING, FUNC_DIR_REV, NULL, NULL, NULL, NULL));
 
     b[0].dir = FUNC_DIR_ANY;
     b[0].state = FUNC_STATE_ANY;
-    TEST_ASSERT_EQUAL_UINT16(1U, func_eval(b, 1, 1, FUNC_STATE_STOPPED, FUNC_DIR_REV, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(1U, func_eval_ex(b, 1, 1, FUNC_STATE_STOPPED, FUNC_DIR_REV, NULL, NULL, NULL, NULL));
 }
 
 static void test_func_eval_callbacks(void)
@@ -640,14 +640,14 @@ static void test_func_eval_callbacks(void)
     b[3].target_id = 7;
 
     s_cb_calls = 0;
-    TEST_ASSERT_EQUAL_UINT16(0, func_eval(b, 4, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0, func_eval_ex(b, 4, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, eval_cb, NULL, NULL, NULL));
     TEST_ASSERT_EQUAL_INT(3, s_cb_calls);
     TEST_ASSERT_EQUAL_UINT8(FUNC_TARGET_LOGIC, s_cb_type);
     TEST_ASSERT_EQUAL_UINT8(6, s_cb_id);
     TEST_ASSERT_TRUE(s_cb_active);
 
     /* A NULL callback must not crash on sound/slot/logic targets. */
-    TEST_ASSERT_EQUAL_UINT16(0, func_eval(b, 4, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT16(0, func_eval_ex(b, 4, 1, FUNC_STATE_ANY, FUNC_DIR_ANY, NULL, NULL, NULL, NULL));
 }
 
 static bool test_vars_get(void *ctx, uint8_t index, int32_t *out)

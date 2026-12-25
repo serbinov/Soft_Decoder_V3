@@ -377,37 +377,26 @@ static void test_overlong_wav_is_skipped(void)
     remove(name);
 }
 
-static void make_old_file(const char *name)
+/* G-STORAGE-9: upload leftovers are cleaned without a clock. A backup survives
+ * the first boot as evidence and goes with the second one. */
+static void test_boot_sweep_removes_upload_artifacts(void)
 {
-    make_file(name);
-    struct utimbuf times;
-    times.actime = time(NULL) - 3600;
-    times.modtime = times.actime;
-    (void)utime(name, &times);
-}
-
-/* G-STORAGE-9: stale upload artifacts are removed at boot; a recent backup is
- * kept because it may still be the only copy of the previous sound. */
-static void test_boot_sweep_removes_stale_artifacts_only(void)
-{
-    make_old_file(DIR_AUDIO "/u00000001_00000001.tmp");
-    make_old_file(DIR_AUDIO "/u00000001_00000002.bak");
-    make_old_file(DIR_AUDIO "/tracks.txt.tmp");
+    make_file(DIR_AUDIO "/u00000001_00000001.tmp");
+    make_file(DIR_AUDIO "/tracks.txt.tmp");
     make_file(DIR_AUDIO "/u00000002_00000001.bak");
+    make_file(DIR_AUDIO "/notes.bak"); /* not ours */
 
     track_recover_result_t r;
     track_recover_from_storage(DIR_AUDIO, DIR_ROOT, &r);
+    TEST_ASSERT_NOT_EQUAL(0, access(DIR_AUDIO "/u00000001_00000001.tmp", 0));
+    TEST_ASSERT_NOT_EQUAL(0, access(DIR_AUDIO "/tracks.txt.tmp", 0));
+    TEST_ASSERT_EQUAL(0, access(DIR_AUDIO "/u00000002_00000001.bak.tmp", 0));
 
-    FILE *f = fopen(DIR_AUDIO "/u00000001_00000001.tmp", "rb");
-    TEST_ASSERT_NULL(f);
-    f = fopen(DIR_AUDIO "/u00000001_00000002.bak", "rb");
-    TEST_ASSERT_NULL(f);
-    f = fopen(DIR_AUDIO "/tracks.txt.tmp", "rb");
-    TEST_ASSERT_NULL(f);
-    f = fopen(DIR_AUDIO "/u00000002_00000001.bak", "rb");
-    TEST_ASSERT_NOT_NULL(f);
-    fclose(f);
-    remove(DIR_AUDIO "/u00000002_00000001.bak");
+    track_recover_from_storage(DIR_AUDIO, DIR_ROOT, &r);
+    TEST_ASSERT_NOT_EQUAL(0, access(DIR_AUDIO "/u00000002_00000001.bak", 0));
+    TEST_ASSERT_NOT_EQUAL(0, access(DIR_AUDIO "/u00000002_00000001.bak.tmp", 0));
+    TEST_ASSERT_EQUAL(0, access(DIR_AUDIO "/notes.bak", 0));
+    remove(DIR_AUDIO "/notes.bak");
 }
 
 int main(void)
@@ -415,7 +404,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_missing_manifest_clears_pending_marker_and_rebuilds);
     RUN_TEST(test_overlong_wav_is_skipped);
-    RUN_TEST(test_boot_sweep_removes_stale_artifacts_only);
+    RUN_TEST(test_boot_sweep_removes_upload_artifacts);
     RUN_TEST(test_rev_s24_intentionally_empty_nvs_survives_orphan_wav);
     RUN_TEST(test_rev_s26_existing_tracks_do_not_hide_partial_restore);
     RUN_TEST(test_recover_errors_never_trigger_destructive_rebuild);

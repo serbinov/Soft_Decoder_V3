@@ -5,6 +5,7 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -385,6 +386,15 @@ esp_err_t selftest_act_function(uint8_t fn, bool on)
     return ESP_OK;
 }
 
+/* A sweep lasts far longer than the task watchdog timeout, and its caller (the
+ * UART listener) is subscribed. One step is at most SELFTEST_SWEEP_MS_MAX. */
+static void sweep_wdt_feed(void)
+{
+    if (esp_task_wdt_status(NULL) == ESP_OK) {
+        (void)esp_task_wdt_reset();
+    }
+}
+
 uint8_t selftest_act_fn_sweep(uint16_t ms)
 {
     if (ms < SELFTEST_ACT_MS_MIN || ms > SELFTEST_SWEEP_MS_MAX) {
@@ -398,6 +408,7 @@ uint8_t selftest_act_fn_sweep(uint16_t ms)
         if (!web_actuation_ready() || web_maintenance_active()) {
             break;
         }
+        sweep_wdt_feed();
         web_apply_function(fn, true);
         vTaskDelay(pdMS_TO_TICKS(ms));
         web_apply_function(fn, false);
@@ -414,6 +425,7 @@ uint8_t selftest_act_aux_sweep(uint16_t ms)
     }
     uint8_t done = 0;
     for (uint8_t ch = 0; ch < AUXIO_CH_COUNT; ++ch) {
+        sweep_wdt_feed();
         if (selftest_act_aux(ch, ms) == ESP_OK) {
             done++;
         }

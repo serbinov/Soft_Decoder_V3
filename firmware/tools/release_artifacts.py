@@ -336,11 +336,40 @@ def publish(args):
         if duplicate.is_file():
             print(f"Removed stale duplicate: {duplicate.name}")
             duplicate.unlink()
+    # A combined OTA of this version built from older firmware can never pass
+    # verification again; build_ota_with_sounds.ps1 recreates it.
+    combined = release / f"ADDITIPUS_AURA-X_v{version}_with_sounds.bin"
+    if combined.is_file() and inspect(combined).get("application_sha256") != sha256(app):
+        print(f"Removed stale combined OTA: {combined.name}")
+        combined.unlink()
     atomic_write(manifest_path, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     checksums = {path.relative_to(release).as_posix() for path in payloads}
     checksums.add("manifest.json")
     write_checksums(release, checksums)
     verify(args)
+
+
+def refresh_packs(args):
+    """Re-register the *.asp files after a sound pack was rebuilt in release/.
+
+    Without this a rebuilt pack fails `verify`, which blocks USB flashing.
+    Firmware entries are kept as published: their hashes are never recomputed.
+    """
+    release = args.release.resolve()
+    manifest_path = release / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    require(manifest["schema"] == 1, "Unsupported release manifest")
+    files = [record for record in manifest["files"] if not record["path"].lower().endswith(".asp")]
+    for path in sorted(release.glob("*.asp")):
+        files.append(dict(path=path.name, offset=None, **inspect(path, getattr(args, "legacy", False))))
+    manifest["files"] = files
+    data = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write(manifest_path, data)
+    digests = {record["path"]: record["sha256"] for record in files}
+    digests["manifest.json"] = sha256(data)
+    lines = [f"{digests[name]}  {name}" for name in sorted(digests)]
+    atomic_write(release / "SHA256SUMS.txt", ("\n".join(lines) + "\n").encode("utf-8"))
+    print("Release manifest updated for the sound packs.")
 
 
 def write_checksums(release, relative_paths):
@@ -476,7 +505,7 @@ def verify(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("publish", "verify", "inspect"))
+    parser.add_argument("command", choices=("publish", "verify", "inspect", "refresh-packs"))
     parser.add_argument("--release", type=Path)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--build", type=Path)
@@ -494,6 +523,9 @@ def main():
                     "Publish needs --build, --version and --partitions")
             require(args.release is not None, "Publish needs --release")
             publish(args)
+        elif args.command == "refresh-packs":
+            require(args.release is not None, "refresh-packs needs --release")
+            refresh_packs(args)
         else:
             require(args.release is not None, "Verify needs --release")
             verify(args)

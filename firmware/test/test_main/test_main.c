@@ -116,13 +116,23 @@ static int g_web_logs;
 
 esp_err_t pinmap_validate(void) { return g_pinmap_err; }
 void motor_boot_safe(void) { g_mask = MOTOR_INHIBIT_CONTROL; }
-esp_err_t motor_init(void) { ++g_motor_init_calls; return g_motor_init_err; }
+/* The real motor_init() resets every inhibit reason to CONTROL. */
+static bool g_motor_init_resets_mask;
+esp_err_t motor_init(void)
+{
+    ++g_motor_init_calls;
+    if (g_motor_init_resets_mask) { g_mask = MOTOR_INHIBIT_CONTROL; }
+    return g_motor_init_err;
+}
 esp_err_t storage_init(void) { ++g_storage_init_calls; return g_storage_init_err; }
 esp_err_t storage_mount(void) { return g_storage_mount_err; }
 storage_backend_t storage_get_backend(void) { return STORAGE_BACKEND_NONE; }
 bool storage_is_mounted(void) { return g_storage_mounted; }
 void motor_bemf_cal_watchdog(void) { ++g_cal_watchdog_calls; }
 bool motor_bemf_cal_active(void) { return g_cal_active; }
+bool motor_estop_latched(void) { return (g_mask & MOTOR_INHIBIT_ESTOP) != 0; }
+static bool g_speed_broadcast;
+bool dcc_speed_is_broadcast(void) { return g_speed_broadcast; }
 bool motor_is_inhibited(void) { return (g_mask & MOTOR_INHIBIT_CONTROL) != 0; }
 esp_err_t settings_init(void) { ++g_settings_init_calls; return g_settings_init_err; }
 esp_err_t audio_init(void) { return g_audio_init_err; }
@@ -435,6 +445,9 @@ void setUp(void)
     g_read_cb = NULL; g_reset_cb = g_estop_cb = g_hard_cb = NULL;
     s_motor_stall_latched = s_function_cleanup_requested = false;
     s_brownout_latched = s_brownout_block_logged = false;
+    s_layout_ok = true;
+    s_pins_ok = true;
+    g_motor_init_resets_mask = false;
     s_safety_ready = NULL;
     mock_task_create_ok = 1;
     mock_task_create_fail_after = -1;
@@ -640,8 +653,36 @@ static void test_cv11_ignored_in_dc_and_web_modes(void)
     g_cv[11] = 1; g_packet = 0;
     g_dc = true;
     safety_step(&timeout);
+    TEST_ASSERT_FALSE(timeout); /* bench supply, DCC never seen */
+    mock_timer_now_us = 5000000;
+    g_packet = 1000000;
+    g_cv[29] |= 4U;             /* analog operation permitted */
+    safety_step(&timeout);
     TEST_ASSERT_FALSE(timeout);
     g_dc = false; g_rails = false;
+    safety_step(&timeout);
+    TEST_ASSERT_FALSE(timeout);
+    TEST_ASSERT_BITS_LOW(MOTOR_INHIBIT_DCC_TIMEOUT, g_mask);
+}
+/* DCC was running, then the station hangs with constant DC on the rails and
+ * analog operation is not permitted: the dead-man must still fire. */
+static void test_cv11_fires_when_dcc_turns_into_forbidden_dc(void)
+{
+    bool timeout = false;
+    g_cv[11] = 1;
+    g_cv[29] = 2;
+    g_dc = true;
+    mock_timer_now_us = 5000000;
+    g_packet = mock_timer_now_us - 400000;
+    safety_step(&timeout);
+    TEST_ASSERT_FALSE(timeout);
+    g_packet = mock_timer_now_us - 600000;
+    safety_step(&timeout);
+    TEST_ASSERT_TRUE(timeout);
+    TEST_ASSERT_BITS_HIGH(MOTOR_INHIBIT_DCC_TIMEOUT, g_mask);
+    /* Packets are back: the inhibit is released. */
+    g_dc = false;
+    g_packet = mock_timer_now_us;
     safety_step(&timeout);
     TEST_ASSERT_FALSE(timeout);
     TEST_ASSERT_BITS_LOW(MOTOR_INHIBIT_DCC_TIMEOUT, g_mask);
@@ -687,6 +728,41 @@ static void test_callbacks_source_leases_and_accepted_motion_only(void)
     g_rails = true; g_dc = true;
     on_dcc_speed(50, true); on_dcc_function(1, true);
     TEST_ASSERT_EQUAL_INT(6, g_motor_calls);
+}
+/* A command station keeps refreshing the old speed. After the web emergency
+ * stop those packets must not move the locomotive until its throttle is at 0. */
+static void test_estop_latch_held_until_dcc_throttle_zero(void)
+{
+    g_mask = MOTOR_INHIBIT_ESTOP;
+    on_dcc_speed(40, true);
+    on_dcc_speed(40, true);
+    TEST_ASSERT_EQUAL_INT(0, g_motor_calls);
+    TEST_ASSERT_EQUAL_INT(0, g_motion);
+    TEST_ASSERT_EQUAL_INT(1, g_web_logs); /* reported once, not per packet */
+    TEST_ASSERT_EQUAL_INT(2, g_notes);
+    TEST_ASSERT_TRUE(motor_estop_latched());
+
+    g_speed_broadcast = true;             /* station-wide stop */
+    on_dcc_speed(0, true);
+    g_speed_broadcast = false;
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    on_dcc_emergency_stop();
+    on_dcc_reset();
+    TEST_ASSERT_TRUE(motor_estop_latched());
+
+    g_rails = false;                      /* the page owns control */
+    on_dcc_speed(0, true);
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    g_rails = true;
+
+    g_mask |= MOTOR_INHIBIT_SAFETY;
+    on_dcc_speed(0, true);
+    TEST_ASSERT_FALSE(motor_estop_latched());
+    TEST_ASSERT_EQUAL_UINT32(MOTOR_INHIBIT_SAFETY, g_mask); /* only its own */
+    int calls = g_motor_calls;
+    on_dcc_speed(40, true);
+    TEST_ASSERT_EQUAL_INT(calls + 1, g_motor_calls);
+    TEST_ASSERT_EQUAL_INT(0, g_lease_depth);
 }
 static void test_dcc_speed_ignored_while_bemf_calibration_owns_bridge(void)
 {
@@ -848,6 +924,27 @@ static void test_brownout_reset_latches_until_clean_stop(void)
     TEST_ASSERT_BITS_LOW(MOTOR_INHIBIT_SAFETY, g_mask);
     TEST_ASSERT_EQUAL_INT(motor_calls + 1, g_motor_calls);
 
+    on_dcc_speed(50, true);
+    TEST_ASSERT_EQUAL_INT(motor_calls + 2, g_motor_calls);
+}
+
+/* "Stop all" is not a throttle at zero: the station resumes the old speed. */
+static void test_brownout_latch_ignores_broadcast_stop(void)
+{
+    g_reset_reason = ESP_RST_BROWNOUT;
+    app_main();
+    g_speed_broadcast = true;
+    on_dcc_speed(0, true);
+    g_speed_broadcast = false;
+    TEST_ASSERT_TRUE(s_brownout_latched);
+    TEST_ASSERT_BITS_HIGH(MOTOR_INHIBIT_SAFETY, g_mask);
+
+    int motor_calls = g_motor_calls;
+    on_dcc_speed(50, true);
+    TEST_ASSERT_EQUAL_INT(motor_calls, g_motor_calls);
+
+    on_dcc_speed(0, true);
+    TEST_ASSERT_FALSE(s_brownout_latched);
     on_dcc_speed(50, true);
     TEST_ASSERT_EQUAL_INT(motor_calls + 2, g_motor_calls);
 }
@@ -1319,6 +1416,29 @@ static void test_track_recovery_reports_each_outcome(void)
     TEST_ASSERT_EQUAL_INT(logs, g_web_logs);
 }
 
+/* ---- audit 2026-12-24 regressions ---- */
+
+static void test_brownout_clear_retains_layout_inhibit(void)
+{
+    s_layout_ok = false;
+    s_brownout_latched = true;
+    g_mask |= MOTOR_INHIBIT_SAFETY;
+    (void)brownout_clear_if_safe();
+    TEST_ASSERT_BITS_HIGH(MOTOR_INHIBIT_SAFETY, g_mask);
+}
+
+static void test_pinmap_inhibit_survives_real_motor_init(void)
+{
+    g_motor_init_resets_mask = true;
+    g_pinmap_err = ESP_FAIL;
+    app_main();
+    TEST_ASSERT_BITS_HIGH(MOTOR_INHIBIT_SAFETY, g_mask);
+    /* A clean stop after a brownout does not repair the pin map either. */
+    s_brownout_latched = true;
+    (void)brownout_clear_if_safe();
+    TEST_ASSERT_BITS_HIGH(MOTOR_INHIBIT_SAFETY, g_mask);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1347,8 +1467,10 @@ int main(void)
     RUN_TEST(test_actual_safety_task_checks_calibration_every_ten_ms);
     RUN_TEST(test_cv11_dcc_timeout_recovery_preserves_other_owners);
     RUN_TEST(test_cv11_ignored_in_dc_and_web_modes);
+    RUN_TEST(test_cv11_fires_when_dcc_turns_into_forbidden_dc);
     RUN_TEST(test_dcc_timeout_uses_lock_free_source);
     RUN_TEST(test_callbacks_source_leases_and_accepted_motion_only);
+    RUN_TEST(test_estop_latch_held_until_dcc_throttle_zero);
     RUN_TEST(test_dcc_speed_ignored_while_bemf_calibration_owns_bridge);
     RUN_TEST(test_dcc_forwards_every_function_key);
     RUN_TEST(test_cv_write_error_prevents_ack_side_effects);
@@ -1358,6 +1480,7 @@ int main(void)
     RUN_TEST(test_hard_reset_safety_runs_in_web_mode);
     RUN_TEST(test_task_budget_contract);
     RUN_TEST(test_brownout_reset_latches_until_clean_stop);
+    RUN_TEST(test_brownout_latch_ignores_broadcast_stop);
     RUN_TEST(test_brownout_clears_on_web_clean_stop);
     RUN_TEST(test_persistence_worker_owns_flush_and_deferred_cleanup);
     RUN_TEST(test_persistence_worker_skips_recovered_timeout_cleanup);
@@ -1383,5 +1506,7 @@ int main(void)
     RUN_TEST(test_selected_default_project_failure_fails_closed);
     RUN_TEST(test_safety_task_reports_stack_high_water);
     RUN_TEST(test_track_recovery_reports_each_outcome);
+    RUN_TEST(test_brownout_clear_retains_layout_inhibit);
+    RUN_TEST(test_pinmap_inhibit_survives_real_motor_init);
     return UNITY_END();
 }

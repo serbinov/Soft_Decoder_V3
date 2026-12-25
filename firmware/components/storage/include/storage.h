@@ -35,6 +35,8 @@ storage_backend_t storage_get_backend(void);
 bool storage_is_mounted(void);
 
 esp_err_t storage_get_free_bytes(uint64_t *out_free_bytes);
+/* Capacity of the mounted volume: what a format makes available again. */
+esp_err_t storage_get_total_bytes(uint64_t *out_total_bytes);
 const char *storage_get_root(void);
 
 #endif

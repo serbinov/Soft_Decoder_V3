@@ -414,21 +414,36 @@ out:
     return err;
 }
 
+static esp_err_t storage_usage(size_t *total, size_t *used)
+{
+    esp_err_t err = storage_access_begin();
+    if (err != ESP_OK) return err;
+
+    err = esp_littlefs_partition_info(s_ext_partition, total, used);
+    storage_access_end();
+    return err;
+}
+
 esp_err_t storage_get_free_bytes(uint64_t *out_free_bytes)
 {
     if (out_free_bytes == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    esp_err_t err = storage_access_begin();
+    size_t total = 0, used = 0;
+    esp_err_t err = storage_usage(&total, &used);
     if (err != ESP_OK) return err;
-
-    size_t total = 0;
-    size_t used = 0;
-    err = esp_littlefs_partition_info(s_ext_partition, &total, &used);
-    storage_access_end();
-    if (err != ESP_OK) {
-        return err;
-    }
     *out_free_bytes = (uint64_t)(total > used ? total - used : 0);
+    return ESP_OK;
+}
+
+esp_err_t storage_get_total_bytes(uint64_t *out_total_bytes)
+{
+    if (out_total_bytes == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t total = 0, used = 0;
+    esp_err_t err = storage_usage(&total, &used);
+    if (err != ESP_OK) return err;
+    *out_total_bytes = (uint64_t)total;
     return ESP_OK;
 }

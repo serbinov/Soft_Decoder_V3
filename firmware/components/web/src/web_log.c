@@ -13,6 +13,7 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -32,6 +33,8 @@ static web_evlog_t s_evlog[WEB_EVLOG_MAX];
 static uint32_t s_evlog_head;
 static uint32_t s_evlog_seq;
 static SemaphoreHandle_t s_evlog_mutex;
+/* Sequence numbers restart at every boot; this tells the page they did. */
+static uint32_t s_evlog_boot;
 
 static size_t utf8_safe_len(const char *s, size_t n)
 {
@@ -59,7 +62,10 @@ static size_t utf8_safe_len(const char *s, size_t n)
 
 esp_err_t web_log_init(void)
 {
-    if (s_evlog_mutex == NULL) s_evlog_mutex = xSemaphoreCreateMutex();
+    if (s_evlog_mutex == NULL) {
+        s_evlog_mutex = xSemaphoreCreateMutex();
+        s_evlog_boot = esp_random();
+    }
     return s_evlog_mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -137,7 +143,8 @@ esp_err_t log_get(httpd_req_t *req)
     if (s_evlog_mutex != NULL) {
         xSemaphoreGive(s_evlog_mutex);
     }
-    buf_appendf(json, sizeof(json), &used, "],\"seq\":%lu}", (unsigned long)transmitted);
+    buf_appendf(json, sizeof(json), &used, "],\"seq\":%lu,\"boot\":%lu}",
+                (unsigned long)transmitted, (unsigned long)s_evlog_boot);
     return send_json(req, json);
 }
 

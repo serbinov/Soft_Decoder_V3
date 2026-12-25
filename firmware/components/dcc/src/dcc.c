@@ -161,6 +161,7 @@ static void mark_packet(void)
 }
 
 static dcc_speed_cb_t s_speed_cb;
+static bool s_packet_broadcast; /* DCC task only */
 static dcc_function_cb_t s_function_cb;
 static dcc_cv_write_cb_t s_cv_write_cb;
 static dcc_cv_read_cb_t s_cv_read_cb;
@@ -419,11 +420,14 @@ static void dispatch(const uint8_t *packet, uint8_t len)
     }
 
     bool is_broadcast = (addr == 0x0000U);
+    s_packet_broadcast = is_broadcast;
     bool via_consist = !long_addr && consist != 0U && addr == consist;
     bool own_address = addr == decoder_addr && long_addr == decoder_long;
     if (!is_broadcast && !via_consist && !own_address) {
         return;
     }
+    /* CV19 may equal the own address: the packet is then addressed to us. */
+    bool function_via_consist = via_consist && !own_address;
     mark_packet();
 
     if (idx >= (uint8_t)(len - 1)) {
@@ -431,7 +435,7 @@ static void dispatch(const uint8_t *packet, uint8_t len)
     }
     uint8_t instr = packet[idx];
     uint8_t payload_len = (uint8_t)(len - idx - 1U);
-    bool ops_write = !via_consist && payload_len == 3U &&
+    bool ops_write = !function_via_consist && payload_len == 3U &&
                      ((instr & 0xFCU) == 0xECU ||
                       ((instr & 0xFCU) == 0xE8U &&
                        (packet[idx + 2U] & 0xF0U) == 0xF0U));
@@ -458,7 +462,6 @@ static void dispatch(const uint8_t *packet, uint8_t len)
     }
 
     bool speed_allowed = is_broadcast || consist == 0U || via_consist;
-    bool function_via_consist = via_consist && !own_address;
 
     /* 128-step speed (0x3F + extended byte). */
     if (instr == 0x3FU && payload_len == 2U && speed_allowed) {
@@ -517,14 +520,20 @@ static void dispatch(const uint8_t *packet, uint8_t len)
             s_last_speed_mode = 14;
             s_last_forward = forward;
             portEXIT_CRITICAL(&s_status_mux);
-            emit_function(0, (instr & 0x10U) != 0, function_via_consist, forward, cv21, cv22);
+            /* A broadcast stop carries no function semantics: leave F0 alone. */
+            if (!is_broadcast) {
+                emit_function(0, (instr & 0x10U) != 0, function_via_consist, forward, cv21, cv22);
+            }
             if (s_speed_cb != NULL) {
                 s_speed_cb(speed, forward);
             }
             return;
         }
+        /* NMRA S-9.2, bits SSSS then C: 0/1 = stop, 2/3 = e-stop (the odd code
+         * is the same command with "direction may be ignored"), 4..31 = steps
+         * 1..28. */
         uint8_t code = (uint8_t)(((instr & 0x0FU) << 1) | ((instr & 0x10U) >> 4));
-        if (code == 1U) {
+        if (code == 2U || code == 3U) {
             portENTER_CRITICAL(&s_status_mux);
             s_last_speed128 = 0;
             s_last_step = 0;
@@ -534,10 +543,9 @@ static void dispatch(const uint8_t *packet, uint8_t len)
             if (s_emergency_stop_cb != NULL) s_emergency_stop_cb();
             return;
         }
-        if (is_broadcast && code != 0U) return;
+        if (is_broadcast && code > 1U) return;
         s_function_forward = forward;
-        uint8_t step = code >= 2U ? (uint8_t)(code - 1U) : 0U;
-        if (step > 28U) step = 28U;
+        uint8_t step = code >= 4U ? (uint8_t)(code - 3U) : 0U;
         uint8_t speed = step != 0U ? dcc_speed_from_28step(step) : 0U;
         portENTER_CRITICAL(&s_status_mux);
         s_last_speed128 = speed;
@@ -598,7 +606,7 @@ static void dispatch(const uint8_t *packet, uint8_t len)
 
     /* Ops-mode (main track) CV access, long form: 1110CCVV.
      *   CC=11 Write Byte, CC=10 Bit Manipulation, CC=01 Verify Byte. */
-    if ((instr & 0xF0U) == 0xE0U && payload_len == 3U && !via_consist) {
+    if ((instr & 0xF0U) == 0xE0U && payload_len == 3U && !function_via_consist) {
         uint8_t cc = (uint8_t)((instr >> 2) & 0x03U);
         uint16_t cv = service_cv_address(instr, packet[idx + 1]);
         uint8_t data = packet[idx + 2];
@@ -913,22 +921,6 @@ fail:
     return err;
 }
 
-void dcc_set_address(uint16_t addr, bool long_addr)
-{
-    portENTER_CRITICAL(&s_cfg_mux);
-    s_decoder_addr = addr;
-    s_decoder_long_addr = long_addr;
-    portEXIT_CRITICAL(&s_cfg_mux);
-}
-
-void dcc_set_consist(uint8_t address, bool reverse_dir)
-{
-    portENTER_CRITICAL(&s_cfg_mux);
-    s_consist_addr = (uint8_t)(address & 0x7FU);
-    s_consist_reverse = reverse_dir;
-    portEXIT_CRITICAL(&s_cfg_mux);
-}
-
 void dcc_reload_config(void)
 {
     bool locked = false;
@@ -975,6 +967,7 @@ void dcc_reload_config(void)
 }
 
 void dcc_register_speed_cb(dcc_speed_cb_t cb) { s_speed_cb = cb; }
+bool dcc_speed_is_broadcast(void) { return s_packet_broadcast; }
 
 void dcc_get_speed_status(uint8_t *speed128, uint8_t *step, bool *forward,
                           uint8_t *mode)

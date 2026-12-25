@@ -84,6 +84,10 @@ Write-Info "Port   : $Port"
 $packArgs = @("-SoundDir", $SoundDir, "-Output", $Pack)
 if ($DefaultScheme) { $packArgs += @("-OnlyList", $manifest) }
 $code = Invoke-Child (Join-Path $web "make_sound_pack.ps1") $packArgs
+if ($code -eq 4 -and (Test-Path -LiteralPath $Pack -PathType Leaf)) {
+    Write-Warn "Python 3 not found; using the existing pack (changes in SOUND are not included)."
+    $code = 0
+}
 if ($code -ne 0) {
     Write-Err "Sound pack build failed (code $code)."
     exit 1

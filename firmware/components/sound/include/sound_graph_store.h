@@ -3,8 +3,11 @@
 
 #include "sound_graph.h"
 
+/* One place is kept for the built-in project, so it can always be restored. */
 #define SG_STORE_MAX_PROJECTS 64U
-#define SG_STORE_MAX_ENTRIES 1024U
+/* Directory scan bound: 64 projects * (9 revisions * 2 files + .latest) = 1216,
+ * plus the selection record and interrupted-save leftovers. */
+#define SG_STORE_MAX_ENTRIES 1536U
 /* Newest revisions kept per project. Older files are pruned after a save;
  * the selected revision is always retained so boot/apply stays valid. */
 #define SG_STORE_KEEP_REVISIONS 8U
@@ -32,6 +35,9 @@ esp_err_t sg_store_save_draft(const char *id, uint32_t expected_revision,
  * existing latest revision), used when unpacking a bundled .asp sound pack. */
 esp_err_t sg_store_save_force(const char *id, const char *json, size_t len,
                               uint32_t *new_revision, sg_diagnostic_t *diag);
+/* ESP_ERR_INVALID_SIZE when saving `id` would exceed the project limit. Lets a
+ * caller refuse before it changes anything else. */
+esp_err_t sg_store_has_room(const char *id);
 esp_err_t sg_store_read(const char *id, uint32_t revision, char **out,
                         size_t *len, uint32_t *actual_revision);
 esp_err_t sg_store_list(sg_store_descriptor_t *out, size_t capacity, size_t *count);

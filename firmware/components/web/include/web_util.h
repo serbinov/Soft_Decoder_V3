@@ -85,8 +85,6 @@ typedef bool (*func_var_get_t)(void *ctx, uint8_t index, int32_t *out);
 uint16_t func_eval_ex(const func_binding_t *bind, size_t count, uint8_t fn, uint8_t state,
                       uint8_t dir, func_eval_cb_t cb, void *ctx,
                       func_var_get_t vars, void *var_ctx);
-uint16_t func_eval(const func_binding_t *bind, size_t count, uint8_t fn, uint8_t state,
-                   uint8_t dir, func_eval_cb_t cb, void *ctx);
 
 /* Per-slot volume: slot 1 defaults to the engine volume, the rest to the
  * effects volume; `cats` may override the category when `cats_loaded`. */

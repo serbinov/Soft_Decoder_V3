@@ -26,6 +26,8 @@
 /* Free the single-client slot after this many idle seconds (default 300). */
 #define WIFI_AP_INACTIVE_SEC 120
 #define WIFI_STA_RETRY_US     (15LL * 1000000LL)
+/* Client role: this long without an address turns the access point on. */
+#define WIFI_STA_LOST_US      (30LL * 1000000LL)
 /* ---------- WiFi ---------- */
 
 static bool s_wifi_started;
@@ -45,14 +47,14 @@ static int64_t s_last_client_us; /* last connect/disconnect; auto-off base */
 static esp_netif_t *s_sta_netif;
 static volatile bool s_sta_enabled;
 static bool s_client_role;
-static bool s_sta_fallback;
 static bool s_ap_active;
 static bool s_ap_fallback;
 static esp_netif_t *s_ap_netif;
 static wifi_config_t s_ap_cfg;
 static char s_ap_ip_cfg[16];
-static int64_t s_client_start_us;
-static volatile bool s_sta_connected;
+static int64_t s_sta_lost_us; /* offline since */
+static volatile bool s_sta_associated; /* radio link only, maybe no address */
+static volatile bool s_sta_connected;  /* has an address: panel is reachable */
 static volatile int s_sta_rssi = -127;
 static char s_sta_ip[16];
 static int64_t s_sta_last_try_us;
@@ -87,6 +89,21 @@ static int64_t wifi_sta_last_try_us(void)
 {
     portENTER_CRITICAL(&s_wifi_time_mux);
     int64_t value = s_sta_last_try_us;
+    portEXIT_CRITICAL(&s_wifi_time_mux);
+    return value;
+}
+
+static void wifi_note_sta_lost_now(void)
+{
+    portENTER_CRITICAL(&s_wifi_time_mux);
+    s_sta_lost_us = esp_timer_get_time();
+    portEXIT_CRITICAL(&s_wifi_time_mux);
+}
+
+static int64_t wifi_sta_lost_us(void)
+{
+    portENTER_CRITICAL(&s_wifi_time_mux);
+    int64_t value = s_sta_lost_us;
     portEXIT_CRITICAL(&s_wifi_time_mux);
     return value;
 }
@@ -170,13 +187,16 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 break;
             case WIFI_EVENT_STA_CONNECTED: {
                 const wifi_event_sta_connected_t *e = data;
-                s_sta_connected = true;
+                s_sta_associated = true; /* online only once DHCP answers */
                 ESP_LOGI(TAG, "station connected to %.*s (channel %u)",
                          (int)e->ssid_len, (const char *)e->ssid, (unsigned)e->channel);
                 break;
             }
             case WIFI_EVENT_STA_DISCONNECTED: {
                 const wifi_event_sta_disconnected_t *e = data;
+                /* Failed retries land here too: they must not restart the timer. */
+                if (s_sta_connected) wifi_note_sta_lost_now();
+                s_sta_associated = false;
                 s_sta_connected = false;
                 s_sta_rssi = -127;
                 s_sta_ip[0] = '\0';
@@ -202,6 +222,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 break;
             }
             case IP_EVENT_STA_LOST_IP:
+                if (s_sta_connected) wifi_note_sta_lost_now();
+                s_sta_connected = false;
                 s_sta_ip[0] = '\0';
                 break;
             case IP_EVENT_ASSIGNED_IP_TO_CLIENT: {
@@ -341,7 +363,8 @@ static void wifi_auto_off_task(void *arg)
                 if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                     s_sta_rssi = ap.rssi;
                 }
-            } else if (esp_timer_get_time() - wifi_sta_last_try_us() >=
+            } else if (!s_sta_associated &&
+                       esp_timer_get_time() - wifi_sta_last_try_us() >=
                        WIFI_STA_RETRY_US) {
                 wifi_note_sta_try_now();
                 ESP_LOGI(TAG, "station reconnect attempt");
@@ -349,8 +372,9 @@ static void wifi_auto_off_task(void *arg)
             }
         }
         if (s_client_role) {
-            if (!s_sta_connected && s_sta_fallback && !s_ap_active &&
-                esp_timer_get_time() - s_client_start_us >= 30LL * 1000000LL) {
+            if (!s_sta_connected && !s_ap_active &&
+                (!s_sta_enabled ||
+                 esp_timer_get_time() - wifi_sta_lost_us() >= WIFI_STA_LOST_US)) {
                 esp_err_t ferr = web_wifi_enable_ap_fallback();
                 if (ferr != ESP_OK) {
                     ESP_LOGW(TAG, "client fallback failed: %s", esp_err_to_name(ferr));
@@ -444,9 +468,9 @@ static esp_err_t wifi_ap_netif_start(void)
     return ESP_OK;
 }
 
-/* Client mode starts with the AP radio off. If the upstream station cannot
- * connect and the user enabled the fallback, turn the AP on so the panel is
- * still reachable. */
+/* Client mode starts with the AP radio off. Whenever the upstream network is
+ * lost or not configured, turn the AP on: the panel is the only way to change
+ * the Wi-Fi settings, so the decoder must never stay without a network. */
 esp_err_t web_wifi_enable_ap_fallback(void)
 {
     if (!s_wifi_started || s_ap_active) {
@@ -472,11 +496,6 @@ bool web_wifi_ap_active(void)
     return s_ap_active;
 }
 
-void web_wifi_set_sta_fallback(bool enabled)
-{
-    s_sta_fallback = enabled;
-}
-
 esp_err_t wifi_start(const settings_config_t *cfg)
 {
     if (cfg->wifi_mode == 0) {
@@ -485,13 +504,13 @@ esp_err_t wifi_start(const settings_config_t *cfg)
 
     s_auto_off_min = cfg->auto_off_min;
     s_client_role = cfg->wifi_role == 1U;
-    s_sta_fallback = cfg->sta_fallback != 0U;
     s_ap_active = false;
     s_ap_fallback = false;
-    s_client_start_us = esp_timer_get_time();
+    wifi_note_sta_lost_now();
+    s_sta_associated = false;
     /* Role AP: the upstream station stays disconnected even if credentials are
-     * stored. Role client: join the home network; the AP is started only as an
-     * explicit fallback when the user enables it. */
+     * stored. Role client: join the home network; the AP is started only while
+     * that network is not available. */
     s_sta_enabled = s_client_role && cfg->sta_enabled != 0U &&
                     cfg->sta_ssid[0] != '\0';
     s_sta_connected = false;
@@ -565,8 +584,7 @@ esp_err_t wifi_start(const settings_config_t *cfg)
     }
 
     /* Role AP: start the access point. Role client: start only the station;
-     * the AP is enabled later only if the fallback checkbox is set and the
-     * upstream link does not come up. */
+     * the AP is enabled later if the upstream link does not come up. */
     /* AP role uses APSTA even without an upstream connection: the idle STA
      * interface is what makes network scanning work while the access point
      * stays up. Client role starts as STA-only (AP is a fallback). */
@@ -642,8 +660,8 @@ esp_err_t wifi_start(const settings_config_t *cfg)
             ESP_LOGW(TAG, "station connect failed: %s", esp_err_to_name(serr));
         }
     }
-    if (s_client_role && s_sta_fallback && !s_sta_enabled) {
-        /* No credentials: the user asked for the AP fallback, so bring it up. */
+    if (s_client_role && !s_sta_enabled) {
+        /* There is no network to join: the AP is the only way in. */
         esp_err_t ferr = web_wifi_enable_ap_fallback();
         if (ferr != ESP_OK) {
             ESP_LOGW(TAG, "client fallback failed: %s", esp_err_to_name(ferr));
@@ -672,9 +690,14 @@ esp_err_t captive_handler(httpd_req_t *req, httpd_err_code_t err)
     }
     /* Captive portal: redirect every unknown path to the page so the phone's
      * connectivity probe opens it automatically (the DNS hijack routes those
-     * probes here). Targets the configured AP address. */
+     * probes here). Targets the configured AP address. Without an active AP
+     * (client role) stay on whatever address the browser used. */
     char loc[40];
-    snprintf(loc, sizeof(loc), "http://%s/", s_ap_ip);
+    if (s_ap_active && s_ap_ip[0] != '\0') {
+        snprintf(loc, sizeof(loc), "http://%s/", s_ap_ip);
+    } else {
+        snprintf(loc, sizeof(loc), "/");
+    }
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", loc);
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -793,6 +816,7 @@ esp_err_t web_wifi_apply_sta(const char *ssid, const char *password, bool enable
     }
     if (!enable) {
         s_sta_enabled = false;
+        s_sta_associated = false;
         s_sta_connected = false;
         s_sta_ip[0] = '\0';
         s_sta_rssi = -127;
@@ -821,12 +845,20 @@ esp_err_t web_wifi_apply_sta(const char *ssid, const char *password, bool enable
         (void)esp_wifi_set_mode(WIFI_MODE_APSTA);
         s_ap_active = true;
     }
+    if (s_sta_enabled) {
+        /* The driver ignores a connect request while it is linked to another
+         * network and refuses a new config during an attempt: leave first. */
+        wifi_note_sta_try_now(); /* keep the supervisor from retrying in between */
+        (void)esp_wifi_disconnect();
+    }
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta);
     if (err != ESP_OK) {
         return err;
     }
     s_sta_enabled = true;
+    s_sta_associated = false;
     s_sta_connected = false;
+    wifi_note_sta_lost_now();
     s_sta_ip[0] = '\0';
     s_sta_rssi = -127;
     wifi_note_sta_try_now();

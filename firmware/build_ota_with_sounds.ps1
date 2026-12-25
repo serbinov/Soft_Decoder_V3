@@ -28,7 +28,20 @@ if ($files.Count -eq 0) {
     Write-Host "[ERROR] No WAV files in $SoundDir" -ForegroundColor Red
     exit 1
 }
-if ($files.Count -gt 20) { throw "The decoder accepts at most 20 WAV files." }
+# The decoder accepts at most 20 sounds inside one update file, and that limit
+# is in the firmware already running on the board. A larger library is therefore
+# published as two files: the firmware and a complete sound pack.
+$separatePack = $files.Count -gt 20
+if ($separatePack) {
+    Write-Host ("[INFO] {0} sounds do not fit into one update file (20 max): building firmware + .asp pack." -f $files.Count) -ForegroundColor Cyan
+    $packOut = Join-Path $PSScriptRoot "..\release\ADDITIPUS_sounds.asp"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\web_flasher\make_sound_pack.ps1") -SoundDir $SoundDir -Output $packOut
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] Sound pack build failed." -ForegroundColor Red
+        exit 1
+    }
+    $files = @()
+}
 foreach ($file in $files) {
     if ($file.Length -eq 0 -or $file.Length -gt 2MB) { throw "WAV exceeds the 2 MiB receiver limit: $($file.Name)" }
     if ([Text.Encoding]::UTF8.GetByteCount($file.Name) -gt 63) { throw "UTF-8 label exceeds 63 bytes: $($file.Name)" }
@@ -58,6 +71,16 @@ if (Test-Path -LiteralPath $published -PathType Leaf) {
     }
 } else {
     Write-Host "[WARN] Published release firmware not found; combined OTA is not cross-checked." -ForegroundColor Yellow
+}
+
+if ($separatePack) {
+    $image = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\release\ADDITIPUS_AURA-X_v$version.bin")).Path
+    $packOut = (Resolve-Path -LiteralPath $packOut).Path
+    Write-Host ""
+    Write-Host "[OK] Two files are ready:" -ForegroundColor Green
+    Write-Host "  1. $image - upload on the update page, wait for the restart"
+    Write-Host "  2. $packOut - upload on the sounds page"
+    exit 0
 }
 
 New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
@@ -117,4 +140,4 @@ try {
 $size = (Get-Item $dst).Length
 Write-Host ""
 Write-Host ("[OK] Combined OTA created: {0} ({1:N0} bytes, {2} sounds)" -f $dst, $size, $files.Count) -ForegroundColor Green
-Write-Host "[INFO] Upload it on the ОБНОВЛЕНИЕ page (firmware + sounds in one file)."
+Write-Host "[INFO] Upload it on the update page (firmware + sounds in one file)."

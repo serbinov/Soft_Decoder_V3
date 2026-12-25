@@ -38,6 +38,7 @@ int ota_stream_read(ota_stream_t *s, uint8_t *dst, size_t n)
             continue;
         }
         if ((r == 0 || r == HTTPD_SOCK_ERR_TIMEOUT) && ++s->idle < 4) {
+            web_transfer_wdt_feed(1);
             continue;
         }
         return -1;

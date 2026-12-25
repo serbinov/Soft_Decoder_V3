@@ -396,18 +396,6 @@ void web_control_motion_note_ip(uint32_t client_ip, uint8_t speed, bool forward)
     portEXIT_CRITICAL(&s_deadman_mux);
 }
 
-void web_control_motion_note(uint8_t speed, bool forward)
-{
-    web_control_motion_note_ip(0, speed, forward);
-}
-
-void web_control_deadman_clear_client(void)
-{
-    portENTER_CRITICAL(&s_deadman_mux);
-    s_deadman_client_ip = 0U;
-    portEXIT_CRITICAL(&s_deadman_mux);
-}
-
 bool web_control_deadman_tick(void)
 {
     if (web_cfg()->control_source == 0U) {        /* rails/DCC owns control */
@@ -426,6 +414,15 @@ bool web_control_deadman_tick(void)
     forward = s_deadman_forward;
     hb = s_deadman_hb_us;
     portEXIT_CRITICAL(&s_deadman_mux);
+
+    /* At rest there is nothing to stop. Forget the last command, otherwise it
+     * would expire later and cancel a calibration. Motion seeds it again. */
+    if (speed != 0U && !motor_is_moving()) {
+        portENTER_CRITICAL(&s_deadman_mux);
+        if (s_deadman_speed == speed && s_deadman_hb_us == hb) s_deadman_speed = 0U;
+        portEXIT_CRITICAL(&s_deadman_mux);
+        return false;
+    }
 
     if (speed == 0U) {
         /* Seed from actual motion (e.g. control switched to web while the

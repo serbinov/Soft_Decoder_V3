@@ -93,7 +93,7 @@ esp_err_t motor_get(httpd_req_t *req)
     /* dutyAvg is the effective applied average from motor_bemf_diag(): the
      * last ~1 s of driven duty including BEMF coast windows and low-duty
      * packet gating, not the nominally requested value. */
-    char json[1120];
+    char json[1152];
     int n = snprintf(json, sizeof(json),
         "{\"ok\":true,\"speed\":%u,\"forward\":%s,"
         "\"targetSpeed\":%u,\"targetForward\":%s,"
@@ -108,7 +108,7 @@ esp_err_t motor_get(httpd_req_t *req)
         "\"bemfEnabled\":%s,\"bemfValid\":%s,\"bemfAcquired\":%s,"
         "\"bemfClosedLoop\":%s,\"openLoop\":%s,\"pidOk\":%s,"
         "\"corr\":%ld,\"err\":%ld,\"windowUs\":%u,\"lowPacket\":%s,"
-        "\"inhibited\":%s,\"inhibit\":%lu,\"tickAgeMs\":%lld,"
+        "\"inhibited\":%s,\"estop\":%s,\"inhibit\":%lu,\"tickAgeMs\":%lld,"
         "\"mode\":%u,\"modeName\":\"%s\","
         "\"testActive\":%s,\"testDuty\":%u,\"testForward\":%s,\"testLeftMs\":%lu}",
         (unsigned)target, target_forward ? "true" : "false",
@@ -131,7 +131,8 @@ esp_err_t motor_get(httpd_req_t *req)
         diag.pid_ok ? "true" : "false",
         (long)diag.corr, (long)diag.error, (unsigned)diag.window_us,
         diag.low_packet ? "true" : "false",
-        inhibited ? "true" : "false", (unsigned long)0,
+        inhibited ? "true" : "false",
+        motor_estop_latched() ? "true" : "false", (unsigned long)0,
         (long long)tick_age_ms, (unsigned)mode, motor_ui_mode_name(mode),
         test_active ? "true" : "false", (unsigned)test_duty,
         test_forward ? "true" : "false", (unsigned long)test_left_ms);
@@ -175,6 +176,15 @@ esp_err_t motor_post(httpd_req_t *req)
     if (speed != cur || forward != cur_fwd) {
         web_log_event("Мотор", "скор %u, напр %s", (unsigned)speed,
                       forward ? "вперёд" : "назад");
+    }
+    if (motor_estop_latched()) {
+        /* Only an explicit zero speed releases the emergency stop. */
+        if (!has_speed || speed != 0U) {
+            web_control_give();
+            return send_json(req, "{\"ok\":false,\"error\":\"emergency stop active\"}");
+        }
+        (void)motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, false);
+        web_log_event("Стоп", "экстренный стоп снят: скорость 0");
     }
     esp_err_t err = motor_set_speed(speed, forward);
     if (err == ESP_OK) {
@@ -255,13 +265,16 @@ esp_err_t motor_duty_post(httpd_req_t *req)
 
 /* Emergency stop: cut the motor and all sound immediately. Deliberately not
  * gated on the control source or actuation readiness so the safety action is
- * always available while the board is responsive. */
+ * always available while the board is responsive. The stop is held until the
+ * active throttle (page, DCC station or DC rail) is set to zero: a command
+ * station keeps refreshing the old speed and would restart the locomotive. */
 esp_err_t emergency_post(httpd_req_t *req)
 {
     /* Cut motion and sound first. The control mutex is only for invalidating a
      * concurrent source lease; an emergency action must never be refused just
      * because a REST handler is doing NVS work under that mutex. */
-    motor_emergency_stop();
+    /* Coasts the bridge at once, like motor_emergency_stop(), and holds it. */
+    (void)motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, true);
     audio_stop_all();
     sound_stop_all();
     web_emergency_reset();

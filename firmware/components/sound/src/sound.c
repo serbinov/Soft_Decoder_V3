@@ -456,7 +456,10 @@ static void sound_apply_duck_locked(void)
         }
     }
     const sg_channel_t *eng = &s_graph_runner->channels[0];
-    uint8_t base = s_graph->states[eng->state].file[0] ? s_graph->states[eng->state].volume : 100U;
+    if (!s_graph->states[eng->state].file[0] && !s_mute) {
+        return; /* silent state: the previous sound fades out at its own volume */
+    }
+    uint8_t base = s_graph->states[eng->state].volume;
     base = (uint8_t)((uint16_t)base * s_engine_volume / 100U);
     uint8_t vol = duck ? (uint8_t)((uint16_t)base * SOUND_DUCK_PCT / 100U) : base;
     if (s_mute) vol = 0;

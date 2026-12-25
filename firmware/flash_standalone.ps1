@@ -1,19 +1,20 @@
 # =============================================================
 #  ADDITIPUS AURA-X standalone flasher (no dependencies)
 #  Pure PowerShell: enters download mode, flashes firmware (bootloader +
-#  partitions + ota_data + app) and uploads sounds. The internal flash is
-#  preserved unless -Erase is given. No Python / esptool required.
+#  partitions + ota_data + app) and uploads all sounds as one .asp pack. The internal flash is
+#  preserved unless -Erase is given. No esptool required; without Python
+#  the published release\ADDITIPUS_sounds.asp is uploaded instead of SOUND.
 #
 #  Usage:
 #    .\flash_standalone.ps1
-#    .\flash_standalone.ps1 -FwDir "..\release\flash_download_tool" -SoundDir "..\..\SOUND"
+#    .\flash_standalone.ps1 -FwDir "..\release\flash_download_tool" -SoundDir "..\SOUND"
 #    .\flash_standalone.ps1 -NoSounds
 #    .\flash_standalone.ps1 -Erase       (opt-in full internal-flash erase)
 #    .\flash_standalone.ps1 -EraseOnly   (erase internal flash, write nothing)
 # =============================================================
 param(
     [string]$FwDir = (Join-Path $PSScriptRoot "..\release\flash_download_tool"),
-    [string]$SoundDir = (Join-Path $PSScriptRoot "..\..\SOUND"),
+    [string]$SoundDir = "",
     [switch]$NoSounds,
     [switch]$Erase,
     [switch]$EraseOnly,
@@ -263,121 +264,6 @@ function Flash-Image($sp, [string]$path, [uint32]$offset, [string]$label) {
 }
 
 # ---------------- PROV sounds ----------------
-function Read-Text-Until($sp, [string]$marker, [int]$timeoutMs) {
-    $deadline = [Environment]::TickCount + $timeoutMs
-    $buf = ""
-    while ([Environment]::TickCount -lt $deadline) {
-        try { $buf += $sp.ReadExisting() } catch { }
-        if ($buf.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) { $script:lastText = $buf; return $true }
-        Start-Sleep -Milliseconds 30
-    }
-    $script:lastText = $buf
-    return $false
-}
-
-# Short readable form of whatever the device last sent (for diagnostics).
-function Format-Rx {
-    $t = ($script:lastText -replace "[\r\n]+", " ").Trim()
-    if ($t.Length -gt 160) { $t = $t.Substring($t.Length - 160) }
-    if (-not $t) { return "<пусто>" }
-    return $t
-}
-
-function Upload-Sounds($sp, [string]$dir) {
-    if (-not (Test-Path $dir)) { throw "sound folder not found: $dir" }
-    $files = @(Get-ChildItem -LiteralPath $dir -Filter *.wav | Sort-Object Name)
-    if ($files.Count -eq 0) { throw "no WAV files in $dir" }
-    $total = ($files | Measure-Object Length -Sum).Sum
-    Write-Info ("{0} sound files, {1:N0} B total -> slots 1..{0}" -f $files.Count, $total)
-
-    # The firmware erases the external NOR after PROV, so it first asks for a
-    # confirmation (PROV-CONFIRM?) that we must answer with PROV-CONFIRM.
-    Write-Info "asking the app to enter provisioning (PROV)..."
-    # After ROM-mode flashing the chip may still be strapped into download
-    # mode, and repeated PROV lines during boot would be read as the
-    # confirmation. Reset once, wait for the listener, send one PROV per try.
-    $reset = {
-        try {
-            $sp.DtrEnable = $false
-            $sp.RtsEnable = $true
-            Start-Sleep -Milliseconds 150
-            $sp.RtsEnable = $false
-        } catch { }
-    }
-    & $reset
-    Start-Sleep -Milliseconds 3500
-    $started = $false
-    for ($i = 0; $i -lt 4 -and -not $started; $i++) {
-        if ($i -gt 0) { & $reset; Start-Sleep -Milliseconds 3500 }
-        try { $sp.DiscardInBuffer(); $sp.Write("PROV`n") } catch { }
-        if (Read-Text-Until $sp "PROV-CONFIRM?" 8000) {
-            Write-Info "  app requires confirmation -> sending PROV-CONFIRM"
-            try { $sp.Write("PROV-CONFIRM`n") } catch { }
-            if (Read-Text-Until $sp "PROV-OK" 6000) { $started = $true }
-            else { Write-Warn ("  attempt {0}: no PROV-OK (got: {1})" -f ($i + 1), (Format-Rx)) }
-        } else {
-            Write-Info ("  attempt {0}: no answer yet (got: {1})" -f ($i + 1), (Format-Rx))
-        }
-    }
-    if (-not $started) {
-        Write-Err "firmware did not enter provisioning - the app is not answering on the port."
-        Write-Warn "  check that the app is running (boot log above) and the port is not busy,"
-        Write-Warn "  then run 'Flash + sounds' again."
-        throw "sound upload failed: firmware did not enter provisioning"
-    }
-    Write-Ok "provisioning started"
-
-    Start-Sleep -Milliseconds 300
-    $sp.BaudRate = 921600
-    $sp.DiscardInBuffer()
-
-    $slot = 1
-    foreach ($f in $files) {
-        $len = $f.Length
-        Write-Info ("slot {0}: {1} ({2:N0} B)" -f $slot, $f.Name, $len)
-        $sp.Write(("PUT {0} {1} {2}`n" -f $slot, $len, $f.Name))
-        if (-not (Read-Text-Until $sp "PUT-OK" 60000)) {
-            Write-Err ("no PUT-OK slot {0} (got: {1})" -f $slot, (Format-Rx))
-            throw ("sound upload failed: no PUT-OK for slot {0}" -f $slot)
-        }
-
-        $fs = [System.IO.File]::OpenRead($f.FullName)
-        $chunk = New-Object byte[] 4096
-        $remaining = $len
-        $sent = 0
-        try {
-            while ($remaining -gt 0) {
-                $n = $fs.Read($chunk, 0, [Math]::Min(4096, [int]$remaining))
-                $sp.Write($chunk, 0, $n)
-                $remaining -= $n
-                $sent += $n
-                if ($len -ge 40960 -and (($sent % 20480) -lt 4096)) {
-                    Write-Host ("    {0}%" -f [int]($sent * 100 / $len))
-                }
-                if ($remaining -gt 0 -and -not (Read-Text-Until $sp "CHUNK" 30000)) {
-                    Write-Err ("data ack timeout slot {0} at {1}/{2} B (got: {3})" -f $slot, $sent, $len, (Format-Rx))
-                    throw ("sound upload failed: data ack timeout for slot {0}" -f $slot)
-                }
-            }
-        } finally { $fs.Dispose() }
-        if (-not (Read-Text-Until $sp "FILE-OK" 60000)) {
-            Write-Err ("no FILE-OK slot {0} (got: {1})" -f $slot, (Format-Rx))
-            throw ("sound upload failed: no FILE-OK for slot {0}" -f $slot)
-        }
-        Write-Ok ("slot {0}: {1} uploaded" -f $slot, $f.Name)
-        $slot++
-    }
-
-    Write-Info "finalizing (DONE)..."
-    try { $sp.Write("DONE`n") } catch { }
-    # On DONE the firmware acks and immediately restarts; the ack can be lost to
-    # the USB re-enumeration. Validation/metadata on a slow external NOR can
-    # exceed the old 8 s window, so wait long enough and keep the older
-    # "not seen is not fatal" behaviour of this ROM-flasher fallback.
-    if (Read-Text-Until $sp "DONE-OK" 180000) { Write-Ok "sounds uploaded, device restarting" }
-    else { Write-Info "sounds uploaded; device is restarting (DONE-OK not seen)" }
-}
-
 # Refuse to flash images that the release manifest did not verify. When the
 # script is pointed at a plain folder without a manifest, at least enforce the
 # ota_0 slot limit so a too-large app cannot overwrite the partition table.
@@ -436,6 +322,13 @@ if (-not $EraseOnly) {
         Write-Err $_.Exception.Message
         exit 1
     }
+}
+
+if (-not $NoSounds -and -not $EraseOnly) {
+    # Build the pack before touching the board.
+    . (Join-Path $PSScriptRoot "tools\sound_pack_lib.ps1")
+    $pack = New-SoundPack (Split-Path $PSScriptRoot -Parent) $SoundDir
+    if (-not $pack) { Write-Err "nothing was flashed"; exit 1 }
 }
 
 $sp = Open-Serial $Port 115200
@@ -532,10 +425,9 @@ try {
             $np = Find-EspPort
         }
         if (-not $np) { throw "device did not reappear after reboot" }
-        $sp = Open-Serial $np 115200
-        $script:rxBuffer.Clear()
-        Write-Info "uploading sounds..."
-        Upload-Sounds $sp $SoundDir
+        Write-Info "uploading the sound pack..."
+        $code = Send-SoundPack (Split-Path $PSScriptRoot -Parent) $np $pack
+        if ($code -ne 0) { throw "sound upload failed (code $code); the firmware is already flashed" }
     }
 
     Write-Ok "DONE"

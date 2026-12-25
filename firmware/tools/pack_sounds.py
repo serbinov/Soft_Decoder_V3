@@ -45,7 +45,8 @@ MAGIC = b"AURASP01"
 PW_MAGIC = b"AURAPW01"
 VERSION = 1
 MAX_FILES = 560
-NAME_MAX = 63
+NAME_MAX = 59  # with ".wav" the name still fits a sound scheme
+NAME_MAX_READ = 63  # packs made by older versions can still be unpacked
 SCHEME_ENTRY_NAME = "__aura_scheme__"
 SCHEME_MAX_BYTES = 131072
 
@@ -288,7 +289,7 @@ def _sanitize(name: str) -> str:
 
 def _valid_entry_name(name: str) -> bool:
     """Reject names that the device would sanitize or that escape a directory."""
-    if not name or len(name.encode("utf-8")) > NAME_MAX:
+    if not name or len(name.encode("utf-8")) > NAME_MAX_READ:
         return False
     if name in (".", "..") or "\x00" in name or "/" in name or "\\" in name:
         return False
@@ -640,7 +641,7 @@ def unpack(asp_path: str, out_dir: str, password: str = "") -> int:
             raise SystemExit("truncated index in %s" % asp_path)
         nlen, vol, ch, bits, rate, eoff, elen = struct.unpack_from("<BBBBIII", data, pos)
         pos += 16
-        if nlen < 1 or nlen > NAME_MAX or pos + nlen > data_off:
+        if nlen < 1 or nlen > NAME_MAX_READ or pos + nlen > data_off:
             raise SystemExit("truncated entry name in %s" % asp_path)
         try:
             name = data[pos:pos + nlen].decode("utf-8")

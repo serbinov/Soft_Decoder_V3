@@ -50,9 +50,6 @@ static portMUX_TYPE s_emergency_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_emergency_pending;
 
 
-/* Heap size of the /api/audio/tracks JSON frame (was a 8 KB stack buffer). */
-#define WEB_TRACKS_JSON_MAX 8192
-
 /* Bounded wait: the DCC task also decodes the emergency stop, so it must
  * never park indefinitely on the function lock held by HTTP/NVS work. */
 #define WEB_FUNC_LOCK_WAIT_MS 30U
@@ -850,18 +847,6 @@ static bool web_func_bind_commit_locked(func_binding_t *tmp, size_t n)
     return true;
 }
 
-static bool web_func_bind_commit(func_binding_t *tmp, size_t n)
-{
-    if (s_bind_mutex != NULL &&
-        xSemaphoreTake(s_bind_mutex, pdMS_TO_TICKS(WEB_FUNC_LOCK_WAIT_MS)) != pdTRUE) {
-        ESP_LOGW(TAG_FUNC, "web_func_bind_commit: bind lock busy, not committed");
-        return false;
-    }
-    bool ok = web_func_bind_commit_locked(tmp, n);
-    if (s_bind_mutex != NULL) xSemaphoreGive(s_bind_mutex);
-    return ok;
-}
-
 static bool web_func_bind_snapshot(func_binding_t *out, size_t *count)
 {
     if (s_func_mutex != NULL &&
@@ -1479,8 +1464,7 @@ esp_err_t web_func_reconcile_slots(const bool *slots)
             bind_changed = true;
             continue;
         }
-        if (kept_bind != i) new_bind[kept_bind] = *b;
-        ++kept_bind;
+        new_bind[kept_bind++] = *b;
     }
     if (bind_changed) {
         new_bind_count = kept_bind;

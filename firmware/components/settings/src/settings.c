@@ -112,7 +112,7 @@ static uint32_t cv_crc32(const uint8_t *data, size_t len)
 
 /* Decoder version (minor) — single source of truth is version.txt; CV7 mirrors
  * its minor. Bump both together. */
-#define SETTINGS_CV7_VERSION 38
+#define SETTINGS_CV7_VERSION 39
 #define SETTINGS_CV29_DEFAULT 0x02U
 
 /* Minimal NMRA baseline + motor PID defaults. */
@@ -146,12 +146,14 @@ static void cv_set_defaults(void)
 /* After an OTA the stored CV blob may still carry the previous firmware
  * version in CV7. Rewrite it once so the reported decoder version matches the
  * running firmware (CV7 is read-only through the CV API). */
+#define SETTINGS_CV7_TRIM_DEFAULTS 11U /* first version with CV66/95 = 128 */
 static void cv_migrate_version(void)
 {
     if (s_cv[7] == SETTINGS_CV7_VERSION) {
         return;
     }
-    if (s_cv[7] < SETTINGS_CV7_VERSION) {
+    /* Older stores have no meaningful trims; later ones belong to the user. */
+    if (s_cv[7] < SETTINGS_CV7_TRIM_DEFAULTS) {
         s_cv[66] = 128U;
         s_cv[95] = 128U;
     }
@@ -410,8 +412,6 @@ esp_err_t settings_load(settings_config_t *cfg)
     if (cfg->wifi_tx_dbm > 20U) cfg->wifi_tx_dbm = 20U;
     LOAD(nvs_read_u8("sta_on", &cfg->sta_enabled, 0));
     cfg->sta_enabled = cfg->sta_enabled ? 1U : 0U;
-    LOAD(nvs_read_u8("sta_fb", &cfg->sta_fallback, 1));
-    cfg->sta_fallback = cfg->sta_fallback ? 1U : 0U;
     LOAD(nvs_read_str("sta_ssid", cfg->sta_ssid, sizeof(cfg->sta_ssid), ""));
     LOAD(nvs_read_str("sta_pass", cfg->sta_password, sizeof(cfg->sta_password), ""));
     LOAD(nvs_read_u8("mvol", &cfg->master_volume, 20));
@@ -464,7 +464,6 @@ static esp_err_t settings_store_locked(const settings_config_t *cfg)
     STORE(nvs_set_u8(s_h, "auto_off", cfg->auto_off_min));
     STORE(nvs_set_u8(s_h, "txp", cfg->wifi_tx_dbm));
     STORE(nvs_set_u8(s_h, "sta_on", cfg->sta_enabled));
-    STORE(nvs_set_u8(s_h, "sta_fb", cfg->sta_fallback));
     STORE(nvs_set_str(s_h, "sta_ssid", cfg->sta_ssid));
     STORE(nvs_set_str(s_h, "sta_pass", cfg->sta_password));
     STORE(nvs_set_u8(s_h, "mvol", cfg->master_volume));
@@ -489,11 +488,11 @@ static void normalize_cv63(settings_config_t *cfg, const settings_config_t *curr
         cfg->cv63_exact = volume_pct_to_cv(cfg->master_volume);
         return;
     }
-    if (cfg->cv63_exact != 0U && cv_to_volume_pct(cfg->cv63_exact) == cfg->master_volume) {
-        return;
-    }
     if (cfg->master_volume == current->master_volume) {
         cfg->cv63_exact = current->cv63_exact;
+        return;
+    }
+    if (cfg->cv63_exact != 0U && cv_to_volume_pct(cfg->cv63_exact) == cfg->master_volume) {
         return;
     }
     cfg->cv63_exact = volume_pct_to_cv(cfg->master_volume);
@@ -572,11 +571,14 @@ esp_err_t settings_pending_flush(void)
     if (s_lock == NULL || xSemaphoreTake(s_lock, 0) != pdTRUE) return ESP_ERR_TIMEOUT;
     portENTER_CRITICAL(&s_cv_mux);
     bool config = s_pending, cv = s_cv_pending, manifest = s_manifest_pending;
+    /* Cleared before the write: a CV8 reset does not take s_lock, and one that
+     * arrives during the write must stay pending. */
+    if (config) s_pending = false;
     s_pending_us = esp_timer_get_time();
     portEXIT_CRITICAL(&s_cv_mux);
     esp_err_t err = config ? settings_store_locked(&s_cfg) : ESP_OK;
     portENTER_CRITICAL(&s_cv_mux);
-    if (config && err == ESP_OK) s_pending = false;
+    if (config && err != ESP_OK) s_pending = true;
     portEXIT_CRITICAL(&s_cv_mux);
     if (err == ESP_OK && cv) err = cv_store_locked();
     xSemaphoreGive(s_lock);
@@ -655,6 +657,9 @@ esp_err_t settings_cv_write(uint16_t idx, uint8_t value)
         }
         return ESP_ERR_INVALID_ARG;
     }
+    if (idx == 1U && (value < 1U || value > 127U)) {
+        return ESP_ERR_INVALID_ARG; /* no short address: the loco would be lost */
+    }
     if (idx == 63U) {
         /* CV63 aliases the master volume. The value is 0..255; "mvol" is
          * stored as 0..100 %. Keep both live copies in sync and retain the
@@ -709,6 +714,7 @@ esp_err_t settings_cv_reset_to_factory(void)
     s_master_volume = 20U;
     s_cfg.master_volume = 20U;
     s_cfg.cv63_exact = s_cv[63];
+    s_pending = true; /* the volume lives in the config blob, not in the CVs */
     ++s_cv_generation;
     s_cv_pending = true;
     s_pending_us = esp_timer_get_time();

@@ -167,6 +167,7 @@ esp_err_t web_transfer_pipe_upload(httpd_req_t *req, FILE *f, int *out_total)
             }
         } else if ((r == 0 || r == -3) && ++idle < 4) {
             ESP_LOGI(TAG_TRANSFER, "UP: recv idle #%d (got %d/%d)", idle, total, (int)req->content_len);
+            web_transfer_wdt_feed(1);
             continue;
         } else {
             ESP_LOGW(TAG_TRANSFER, "UP: recv failed (%d, got %d/%d)", r, total, (int)req->content_len);
@@ -223,8 +224,10 @@ bool web_transfer_aborted(void)
     return aborted;
 }
 
-/* Feed the TWDT only when a read/write actually moved bytes. Idle recv retries
- * and deadline polling must not hide a stalled peer. */
+/* Feed the TWDT when a read/write moved bytes, a bounded local file step
+ * finished or one of the few allowed idle recv retries starts. Those retries
+ * last longer than the TWDT period, and a stalled peer has to end in a clean
+ * abort, not in a reset. Unbounded polling must not feed it. */
 void web_transfer_wdt_feed(size_t bytes)
 {
     if (bytes == 0U || !s_transfer_wdt_subscribed) return;

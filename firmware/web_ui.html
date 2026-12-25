@@ -20,7 +20,6 @@ input[type=range]{width:100%;accent-color:var(--accent)}
    on the left and the selected section on the right. */
 .page{display:grid;gap:10px;align-items:start;grid-template-columns:1fr}
 .page>.panel{margin-bottom:0}
-.span-all{grid-column:1/-1}
 .uptime-line{grid-column:1/-1;order:99}
 @media(min-width:760px){
   .page[data-page=control]{grid-template-columns:minmax(230px,320px) minmax(0,1fr)}
@@ -66,7 +65,6 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 /* Wi-Fi is a vertical stack of named sections even when the panel is split. */
 .page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.wifi-status,
 .page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.wifi-block,
-.page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.wifi-layout,
 .page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.seg,
 .page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.hint,
 .page[data-page=settings].md-on .set-body>.panel.active.split>.bd>.wifi-actions{grid-column:1/-1}
@@ -111,7 +109,6 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 .btn.x{min-width:24px;min-height:24px;height:24px;padding:0;font-size:11px;line-height:1;display:inline-flex;align-items:center;justify-content:center;color:var(--bad);border-color:#7b3030;background:var(--btn2-bg);margin-left:auto}
 .row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
 .field{display:flex;flex-direction:column;gap:4px}
-.field.grow{flex:1;min-width:0}
 .field label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--text);font-weight:600}
 input[type=number],input[type=text],input[type=password],select{padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--input);color:var(--text);width:100%;outline:none}
 input:focus,select:focus{border-color:var(--accent)}
@@ -123,9 +120,6 @@ label{color:var(--text);font-weight:600}
 .wifi-dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:0 0 auto}
 .wifi-dot.on{background:var(--good);box-shadow:0 0 0 3px rgba(76,175,114,.16)}
 .wifi-dot.wait{background:var(--warn);box-shadow:0 0 0 3px rgba(224,162,74,.16)}
-.wifi-sec{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
-.wifi-sec h3{margin:0 0 8px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--text);font-weight:600}
-.wifi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 14px;align-items:end}
 .wifi-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
 .wifi-block{border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:12px 0 0;min-width:0}
 .wifi-block>legend{padding:0 4px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--text);font-weight:600}
@@ -139,7 +133,6 @@ label{color:var(--text);font-weight:600}
 .pw-row{display:flex;gap:6px;align-items:stretch}
 .pw-row input{flex:1;min-width:0}
 .pw-row .btn{flex:0 0 auto;padding-left:10px;padding-right:10px}
-.wifi-sep{border-top:1px solid var(--line);margin:10px 0}
 /* The Wi-Fi panel uses the same full working width as tall settings panels. */
 /* Keep the Wi-Fi panel at the normal settings-column width (not full-width). */
 .page[data-page=settings].md-on .set-body>.panel.active#panel_wifi{grid-column:auto;min-width:0;max-width:760px}
@@ -158,9 +151,9 @@ label{color:var(--text);font-weight:600}
 .speed-row .val{font-family:ui-monospace,Consolas,monospace;font-size:13px;font-weight:700;color:var(--text);text-align:right}
 .dir-row{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:8px}
 .dir-row .btn{white-space:normal;line-height:1.1;padding:8px 4px;font-size:12px;min-height:48px}
-.nav-settings-btn{display:none}
 .btn.emergency{background:var(--bad-bg);border-color:var(--bad-bg);color:#ffffff;font-weight:700}
 .btn.emergency:hover{border-color:#ffffff}
+.estop-note{background:var(--bad-bg);color:#ffffff;font-weight:700;padding:10px 12px;margin:10px 10px 0;border-radius:var(--radius)}
 .fn-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:7px}
 .fn-grid .btn{min-height:44px;font-size:12px;font-weight:700}
 .speed-mode-row{display:grid;grid-template-columns:auto 1fr;gap:10px;align-items:center;margin:0 0 10px}
@@ -185,13 +178,11 @@ label{color:var(--text);font-weight:600}
 .vol label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--text);font-weight:600}
 .vol .val{font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--text);text-align:right}
 
-.s-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .slot{border:1px solid var(--line);border-radius:8px;background:var(--panel2);padding:8px;display:grid;gap:6px;min-width:0}
 .slot.playing{border-color:var(--good);box-shadow:0 0 0 1px rgba(62,207,142,.15) inset}
 .slot .head{display:flex;justify-content:space-between;align-items:center;gap:6px;min-width:0}
 .slot .idx{font-size:11px;color:var(--muted);font-family:ui-monospace,Consolas,monospace;white-space:nowrap}
 .slot .name{display:block;font-size:13px;font-weight:700;flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.slot .name .ni{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
 .slot .file{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .slot .acts{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .slot input[type=file]{display:none}
@@ -273,7 +264,6 @@ html[data-theme=light] .export-mask{background:rgba(20,30,60,.45)}
 
 @media(max-width:760px){
   .shell{padding:0 12px 10px}
-  .s-grid{grid-template-columns:1fr}
   .cv-quick{grid-template-columns:1fr 1fr}
   .fn-grid{grid-template-columns:repeat(auto-fill,minmax(72px,1fr))}
   .lib{--lib-cols:24px minmax(0,1fr) 30px minmax(48px,1fr) 26px 28px}
@@ -414,6 +404,7 @@ html[data-theme=light] .export-mask{background:rgba(20,30,60,.45)}
     </div>
     <div class="panel">
       <h2 data-i18n="ctrl_title">Управление</h2>
+      <div class="estop-note" id="estop_note" role="status" style="display:none"></div>
       <div class="bd" id="control_body">
         <div class="speed-row">
           <label data-i18n="ctrl_speed">Скорость</label>
@@ -736,8 +727,7 @@ html[data-theme=light] .export-mask{background:rgba(20,30,60,.45)}
           </div>
           <select id="wifi_sta_scan_list" style="display:none" onchange="pickWifiSsid()"></select>
           <div class="hint" id="wifi_scan_status" style="display:none"></div>
-          <div class="wifi-sep"></div>
-          <label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400"><input type="checkbox" id="wifi_sta_fallback" style="width:auto"><span data-i18n="wifi_sta_fallback">Если не удалось подключиться, автоматически включить точку доступа</span></label>
+          <p class="hint" data-i18n="wifi_sta_backup">Если внешняя сеть недоступна, точка доступа включится сама.</p>
         </div>
       </fieldset>
 
@@ -885,22 +875,23 @@ offline_banner:'⚠ Нет связи с устройством. Проверь�
 theme_title:'Светлая / тёмная тема',theme_aria:'Переключить тему',
 lang_aria:'Переключить язык',lang_title:'Переключить на английский',
 ctrl_via:'Управление через',src_rails:'Рельсы',src_web:'Веб',
-ctrl_dc:'DC — аналоговое управление',ctrl_mode:'Режим',mode_hint:'DCC — цифровое управление с рельс. DC — управление от напряжения на рельсах.',
-ctrl_hint_default:'Управление скоростью и функциями — с выбранного источника.',
+mode_hint:'DCC — цифровое управление с рельс. DC — управление от напряжения на рельсах.',
 ctrl_title:'Управление',ctrl_speed:'Скорость',
 dcc_step_mode:'DCC шаги',dcc_step_14:'14 шагов',dcc_step_28:'28 шагов',dcc_step_128:'128 шагов',
-motor_diag_title:'Режим двигателя',md_target:'Цель',md_applied:'Факт',md_duty:'ШИМ',md_rail:'Рельсы',md_bemf:'BEMF',md_pid:'PID',md_tick:'Тик',md_inhibit:'Блокировка',md_dcc_prefix:'DCC: ',
+motor_diag_title:'Режим двигателя',md_target:'Цель',md_applied:'Факт',md_duty:'ШИМ',md_rail:'Рельсы',md_bemf:'BEMF',md_pid:'PID',md_tick:'Тик',md_inhibit:'Блокировка',
 md_mode_idle:'СТОП',md_mode_start:'СТАРТ',md_mode_accel:'РАЗГОН',md_mode_decel:'ТОРМОЖЕНИЕ',md_mode_cruise:'ХОД',md_mode_reverse:'РЕВЕРС',md_mode_inhibited:'БЛОКИРОВКА',md_mode_no_tick:'НЕТ ТИКА',md_mode_unknown:'—',
 md_bemf_off:'выкл',md_bemf_open:'открытый',md_bemf_closed:'замкнутый',md_yes:'да',md_no:'нет',
 ctrl_back:'◀ Назад',ctrl_stop:'■ Стоп',ctrl_emergency:'⛔ Экстренный Стоп',ctrl_fwd:'Вперёд ▶',
 hint_web:'Управление мотором и функциями — с веб-интерфейса.',
+estop_web:'Экстренный стоп включён. Чтобы снова ехать, нажмите «Стоп» или поставьте скорость 0.',
+estop_rails:'Экстренный стоп включён. Чтобы снова ехать, поставьте регулятор на 0. В режиме DC подержите 0 одну секунду.',
 hint_rails:'Управление — с рельс. По умолчанию режим DCC; включите «DC», чтобы управлять от напряжения на рельсах.',
 info_title:'Информация',info_device:'Устройство',info_placeholder:'ТЕПЛОВОЗ',save:'Сохранить',
 info_fw:'Версия прошивки',info_addr:'Адрес',info_state:'Состояние',
 set_nav_aria:'Разделы настроек',grp_motion:'Движение',grp_sound:'Конфигурация',grp_settings:'Настройки',grp_service:'Сервис',
-nav_bemf:'Калибровка BEMF',nav_mode:'Режим управления',nav_snd:'Звуки',nav_mixes:'Миксы',nav_schemes:'Конструктор Блок Схем',nav_pack_import:'Импорт звуков и схемы',nav_pack_export:'Экспорт звуков и схемы',nav_cv:'CV',nav_wifi:'Wi-Fi',nav_ota:'Обновление',nav_bemf_base:'Базовые настройки',nav_log:'Журнал',
+nav_bemf:'Калибровка BEMF',nav_mode:'Режим управления',nav_snd:'Звуки',nav_schemes:'Конструктор Блок Схем',nav_pack_import:'Импорт звуков и схемы',nav_pack_export:'Экспорт звуков и схемы',nav_cv:'CV',nav_wifi:'Wi-Fi',nav_ota:'Обновление',nav_bemf_base:'Базовые настройки',nav_log:'Журнал',
 uptime_label:'Устройство работает:',
-bemf_use:'Использовать BEMF для двигателя',bemf_calibrate:'Калибровать',bemf_reset:'Сброс',bemf_cancel:'Отменить',bemf_mode_auto:'Стандартный (AUTO, ШИМ-свип)',bemf_apply_pid:'Применить рекомендованные PID',bemf_profile_points:'Точки кривой',bemf_profile_sweep:'Шаги свипа',bemf_profile_points_auto:'AUTO',bemf_profile_hint:'AUTO хранит сглаженную монотонную кривую из нескольких точек (до 16) от speed 1 до 126. Нижняя — измеренный BEMF на первом движении; верхняя — устойчивый участок, а не единичный максимум. Свип останавливается на потолке BEMF (90 % rail); PID работает с самого начала вращения.',bemf_log_wait:'Лог шагов появится во время свипа.',md_bemf_sensor:'Датчик BEMF',bemf_low_title:'Минимальный устойчивый ход',bemf_low_run:'Пуск ШИМ',bemf_low_stop:'Стоп',bemf_low_save:'Сохранить старт и калибровать',bemf_low_hint:'Найдите минимальный процент, при котором двигатель устойчиво вращается, затем сохраните: CV2 станет стартовым ШИМ (duty/4), и запустится AUTO-калибровка с этим порогом. Пуск держится до 5 с и продлевается, пока страница открыта.',bemf_low_saved:'Минимальный ход сохранён',bemf_low_run_on:'Тест ШИМ включён',bemf_low_run_off:'Тест ШИМ остановлен',wiz_step1:'Старт',wiz_step2:'Минимальный ход',wiz_step3:'Авто-калибровка',wiz_step4:'Результат',wiz_start:'Начать калибровку',wiz_factory:'Заводские',wiz_start_hint:'Новая калибровка затирает сохранённые значения. «Заводские» возвращают встроенную кривую BEMF (CV2 не меняется).',wiz_low_hint:'Поднимите ШИМ до минимального устойчивого вращения и нажмите «Далее» — порог сохранится в CV2 и запустится авто-калибровка. Ниже 8 % ШИМ идёт пачками импульсов.',wiz_loop_open:'петля BEMF разомкнута',wiz_low_save:'Далее',wiz_cancel:'Отмена',wiz_back:'Назад',wiz_low_rails:'Тест ШИМ недоступен при управлении с рельс.',wiz_switch_web:'Переключить на «Веб»',wiz_packets:'пачки',wiz_retry:'Повторить',wiz_res_start_failed:'Калибровка не запустилась',wiz_auto_hint:'Шаг 3. Авто-калибровка запускается автоматически: свип ШИМ, поиск окна замера, PID и сохранение результата.',wiz_auto_start:'Запустить авто-калибровку',wiz_auto_retry:'Повторить авто-калибровку',wiz_auto_starting:'Запуск авто-калибровки…',wiz_saved_note:'Готово. Результаты сохранены; BEMF-регулятор включён и работает по калиброванной кривой. Новая калибровка затрёт эти данные.',wiz_res_low_lbl:'Минимальный ход',wiz_res_curve_lbl:'Кривая BEMF',wiz_low_bemf_lbl:'BEMF на старте',wiz_low_b1b2_lbl:'B1 / B2 (pin)',wiz_low_mode_lbl:'Режим ШИМ',wiz_low_mode_cont:'непрерывный',wiz_new:'Новая калибровка',wiz_done:'Готово',wiz_confirm_new:'Начать новую калибровку? Сохранённая кривая будет удалена.',wiz_confirm_factory:'Вернуть заводские параметры? Сохранённая кривая BEMF будет удалена; CV2 не изменится.',wiz_current_stored:'Сохранённая',wiz_current_factory:'Заводская (встроенная кривая)',wiz_saved_low:'Старт',wiz_sensor:'Датчик',wiz_started:'Калибровка начата',wiz_reset_done:'Заводские параметры восстановлены',bemf_mode_stored:'Текущая кривая',bemf_profile_title:'Параметры калибровки BEMF',bemf_profile_mode:'Режим',bemf_profile_points:'Точки кривой',bemf_profile_stalled:'Пропущено',bemf_profile_ceiling:'Потолок BEMF',bemf_profile_first:'Первый сигнал BEMF',bemf_profile_pwm:'ШИМ BEMF (первый/последний)',bemf_profile_sensor:'Датчик BEMF',bemf_profile_window:'Окно BEMF',bemf_profile_dwell:'Выдержка',bemf_profile_unit_us:'мкс',bemf_profile_settle:'Средний settle',bemf_profile_gain:'Наклон BEMF',bemf_profile_pid:'PID (Kp/Ki/Kd)',bemf_profile_quality:'Качество',bemf_profile_applied:'PID в CV54..56',bemf_profile_yes:'да',bemf_profile_no:'нет',bemf_profile_unit_ms:'мс',bemf_profile_unit_gain:'мВ/duty',
+bemf_use:'Использовать BEMF для двигателя',bemf_cancel:'Отменить',bemf_mode_auto:'Стандартный (AUTO, ШИМ-свип)',bemf_apply_pid:'Применить рекомендованные PID',bemf_profile_points:'Точки кривой',bemf_profile_sweep:'Шаги свипа',bemf_profile_hint:'AUTO хранит сглаженную монотонную кривую из нескольких точек (до 16) от speed 1 до 126. Нижняя — измеренный BEMF на первом движении; верхняя — устойчивый участок, а не единичный максимум. Свип останавливается на потолке BEMF (90 % rail); PID работает с самого начала вращения.',bemf_log_wait:'Лог шагов появится во время свипа.',md_bemf_sensor:'Датчик BEMF',bemf_low_run:'Пуск ШИМ',bemf_low_stop:'Стоп',bemf_low_save:'Сохранить старт и калибровать',bemf_low_saved:'Минимальный ход сохранён',bemf_low_run_on:'Тест ШИМ включён',bemf_low_run_off:'Тест ШИМ остановлен',wiz_step1:'Старт',wiz_step2:'Минимальный ход',wiz_step3:'Авто-калибровка',wiz_step4:'Результат',wiz_start:'Начать калибровку',wiz_factory:'Заводские',wiz_low_hint:'Поднимите ШИМ до минимального устойчивого вращения и нажмите «Далее» — порог сохранится в CV2 и запустится авто-калибровка. Ниже 8 % ШИМ идёт пачками импульсов.',wiz_low_save:'Далее',wiz_cancel:'Отмена',wiz_back:'Назад',wiz_low_rails:'Тест ШИМ недоступен при управлении с рельс.',wiz_switch_web:'Переключить на «Веб»',wiz_packets:'пачки',wiz_retry:'Повторить',wiz_res_start_failed:'Калибровка не запустилась',wiz_auto_hint:'Шаг 3. Авто-калибровка запускается автоматически: свип ШИМ, поиск окна замера, PID и сохранение результата.',wiz_auto_retry:'Повторить авто-калибровку',wiz_auto_starting:'Запуск авто-калибровки…',wiz_saved_note:'Готово. Результаты сохранены; BEMF-регулятор включён и работает по калиброванной кривой. Новая калибровка затрёт эти данные.',wiz_res_low_lbl:'Минимальный ход',wiz_res_curve_lbl:'Кривая BEMF',wiz_low_bemf_lbl:'BEMF на старте',wiz_low_b1b2_lbl:'B1 / B2 (pin)',wiz_low_mode_lbl:'Режим ШИМ',wiz_low_mode_cont:'непрерывный',wiz_done:'Готово',wiz_confirm_new:'Начать новую калибровку? Сохранённая кривая будет удалена.',wiz_current_stored:'Сохранённая',wiz_current_factory:'Заводская (встроенная кривая)',wiz_saved_low:'Старт',wiz_started:'Калибровка начата',bemf_mode_stored:'Текущая кривая',bemf_profile_title:'Параметры калибровки BEMF',bemf_profile_mode:'Режим',bemf_profile_points:'Точки кривой',bemf_profile_stalled:'Пропущено',bemf_profile_ceiling:'Потолок BEMF',bemf_profile_first:'Первый сигнал BEMF',bemf_profile_pwm:'ШИМ BEMF (первый/последний)',bemf_profile_sensor:'Датчик BEMF',bemf_profile_window:'Окно BEMF',bemf_profile_dwell:'Выдержка',bemf_profile_unit_us:'мкс',bemf_profile_settle:'Средний settle',bemf_profile_gain:'Наклон BEMF',bemf_profile_pid:'PID (Kp/Ki/Kd)',bemf_profile_quality:'Качество',bemf_profile_applied:'PID в CV54..56',bemf_profile_yes:'да',bemf_profile_no:'нет',bemf_profile_unit_ms:'мс',bemf_profile_unit_gain:'мВ/duty',
 bemf_status_idle:'Статус: —',
 bemf_lbl_idle:'Калибровка не выполнялась',bemf_lbl_running:'Калибровка идёт, не трогайте мотор...',bemf_lbl_saving:'Сохранение калибровки...',bemf_lbl_succeeded:'Новая калибровка завершена и сохранена',bemf_lbl_cancelled:'Калибровка отменена',bemf_lbl_failed:'Калибровка не удалась',
 bemf_phase_preflight:'проверка покоя и датчика BEMF...',bemf_phase_window:'подбор окна замера...',bemf_phase_curve:'измерение кривой...',bemf_phase_saving:'сохранение...',
@@ -913,31 +904,27 @@ bemf_step:'Калибровка: шаг ',bemf_step_of:' из ',
 bemf_confirm_clear:'Сбросить сохранённую калибровку BEMF?',
 snd_title:'Звуки',free_prefix:'Свободно на внешней памяти: ',free_space_idle:'Свободно на внешней памяти: —',refresh:'Обновить',stop:'■ Стоп',
 pack_uploading:'пакет ',pack_done:'пакет загружен, звуков: ',pack_scheme_loaded:' + звуковая схема',pack_empty:'на устройстве нет звуков',lib_play:'Плей',col_num:'№',file_col:'Файл',vol_col:'Громкость',play_target:'Воспроизведение:',play_pc:'На компьютере',play_decoder:'На декодере',pack_bad_ext:'нужен файл .asp: ',pack_hint:'Формат .asp — контейнер звукового пакета и звуковой схемы (IMA ADPCM/PCM16 + scheme.json)',size_col:'Размер',lib_search_ph:'Поиск звука...',lib_loading:'Загрузка звуков...',
-cat_engine:'двигатель',cat_effects:'эффекты',cat_short_engine:'ДВ',cat_short_effect:'ЭФ',
-cat_engine_title:'Двигатель (громкость «Двигатель»)',cat_effect_title:'Эффект (громкость «Эффекты»)',
 upload_wav:'Загрузить WAV',del_track_title:'Удалить звук',del_sound_confirm:'Удалить звук «',del_sound_confirm_b:'» с устройства?',
-pw_export_msg:'Пароль для экспорта (минимум 8 символов):',pw_import_msg:'Пакет защищён паролем. Введите пароль для импорта:',pw_wrong:'неверный пароль или повреждённый пакет',pw_short:'пароль должен быть не короче 8 символов',pw_min_hint:'Минимум {n} символов: {cur}/{n}',pack_legacy_warn:'старый формат защиты пакета; пересохраните пакет с новым паролем',pack_checking:'проверка пароля...',pack_exporting:'Экспорт звуков и схемы...',pack_export_title:'Экспорт звуков и схемы',pack_export_sub_used:'Звуков в схеме: ',pack_export_sub_all:'Схема не выбрана — экспортируются все звуки: ',pack_export_preparing:'подготовка…',pack_export_encrypt:'шифрование пакета…',pack_exported:'Звуки и схема сохранены: ',pack_stats_title:'Звуковой пакет и схема',pack_save_title:'Сохранить звуковой пакет и схему?',pack_export_btn:'Сохранить',pack_export_too_big:'Пакет больше 15 МБ. Сохранить его можно, но импортировать на декодер не получится: удалите часть звуков или перекодируйте их в ADPCM.',pack_exported_big:'Пакет сохранён, но он больше 15 МБ: импорт на декодер невозможен.',pack_export_cancelled:'экспорт отменён',pack_stat_sounds:'Звуки',pack_stat_size:'Размер пакета',pack_stat_audio:'Аудио',pack_stat_format:'Формат',pack_stat_rate:'Частота',pack_stat_scheme:'Звуковая схема',pack_stat_pw:'Пароль',pack_pw_yes:'есть',pack_pw_no:'нет',pack_scheme_none:'нет',pack_import_btn:'Импортировать',pack_replace_warn:'ВНИМАНИЕ: текущие звуки и схема на устройстве будут заменены.',pack_replace_warn_sounds:'ВНИМАНИЕ: текущие звуки на устройстве будут заменены, звуковая схема останется.',pack_invalid:'некорректный звуковой пакет: ',pack_err_header:'повреждённый заголовок',pack_err_version:'неподдерживаемая версия',pack_err_index:'повреждённый индекс',pack_err_entry:'неверная запись звука: ',pack_err_adpcm_stereo:'стерео ADPCM не поддерживается: ',pack_compressed:'сжато в ADPCM: ',pack_repaired:'исправлено повреждённых записей: ',pack_err_name:'недопустимое имя звука',pack_err_dup:'повторяющееся имя звука: ',pack_err_bounds:'данные выходят за границы файла',pack_err_size:'несовпадение размера данных',pack_err_no_audio:'в пакете нет звуковых файлов',pack_err_scheme:'повреждённая звуковая схема',pack_err_missing:'схема ссылается на отсутствующий звук: ',pack_err_library_big:'в библиотеке больше 560 звуков, экспорт невозможен: ',pack_states:'состояний',pack_transitions:'переходов',pack_effects:'эффектов',hz:'Гц',wav_bad_ext:'нужен файл .wav: ',wav_uploaded:'загружен звук: ',
+pw_export_msg:'Пароль для экспорта (минимум 8 символов):',pw_import_msg:'Пакет защищён паролем. Введите пароль для импорта:',pw_wrong:'неверный пароль или повреждённый пакет',pw_short:'пароль должен быть не короче 8 символов',pw_min_hint:'Минимум {n} символов: {cur}/{n}',pack_legacy_warn:'старый формат защиты пакета; пересохраните пакет с новым паролем',pack_checking:'проверка пароля...',pack_exporting:'Экспорт звуков и схемы...',pack_export_title:'Экспорт звуков и схемы',pack_export_sub_used:'Звуков в схеме: ',pack_export_sub_all:'Схема не выбрана — экспортируются все звуки: ',pack_export_preparing:'подготовка…',pack_export_encrypt:'шифрование пакета…',pack_exported:'Звуки и схема сохранены: ',pack_stats_title:'Звуковой пакет и схема',pack_save_title:'Сохранить звуковой пакет и схему?',pack_export_btn:'Сохранить',pack_export_too_big:'Пакет больше 15 МБ. Сохранить его можно, но импортировать на декодер не получится: удалите часть звуков или перекодируйте их в ADPCM.',pack_exported_big:'Пакет сохранён, но он больше 15 МБ: импорт на декодер невозможен.',pack_export_cancelled:'экспорт отменён',pack_stat_sounds:'Звуки',pack_stat_size:'Размер пакета',pack_stat_audio:'Аудио',pack_stat_format:'Формат',pack_stat_rate:'Частота',pack_stat_scheme:'Звуковая схема',pack_stat_pw:'Пароль',pack_pw_yes:'есть',pack_pw_no:'нет',pack_scheme_none:'нет',pack_import_btn:'Импортировать',pack_replace_warn:'ВНИМАНИЕ: текущие звуки и схема на устройстве будут заменены.',pack_replace_warn_sounds:'ВНИМАНИЕ: текущие звуки на устройстве будут заменены, звуковая схема останется.',pack_invalid:'некорректный звуковой пакет: ',pack_err_header:'повреждённый заголовок',pack_err_version:'неподдерживаемая версия',pack_err_index:'повреждённый индекс',pack_err_entry:'неверная запись звука: ',pack_err_adpcm_stereo:'стерео ADPCM не поддерживается: ',pack_compressed:'сжато в ADPCM: ',pack_repaired:'исправлено повреждённых записей: ',pack_err_name:'недопустимое имя звука',pack_err_long:'имя звука длиннее 59 байт (29 русских букв), переименуйте файл: ',pack_err_dup:'повторяющееся имя звука: ',pack_err_bounds:'данные выходят за границы файла',pack_err_size:'несовпадение размера данных',pack_err_no_audio:'в пакете нет звуковых файлов',pack_err_scheme:'повреждённая звуковая схема',pack_err_missing:'схема ссылается на отсутствующий звук: ',pack_err_library_big:'в библиотеке больше 560 звуков, экспорт невозможен: ',pack_states:'состояний',pack_transitions:'переходов',pack_effects:'эффектов',hz:'Гц',wav_bad_ext:'нужен файл .wav: ',wav_uploaded:'загружен звук: ',
 cv_title:'CV',cv_num:'Номер CV',cv_value:'Значение',cv_write:'Записать',cv_factory:'К заводским параметрам CV',cv_search_ph:'Поиск CV...',cv_show_table:'Таблица CV67..94',
 nothing_found:'Ничего не найдено',readonly:'только чтение',
 wifi_title:'Настройки WiFi',wifi_ip:'IP-адрес точки доступа',wifi_ssid:'Имя точки доступа (SSID)',
 wifi_pw:'Новый пароль точки доступа',wifi_pw_ph:'≥8 символов; пусто = без пароля',pw_show:'Показать',pw_hide:'Скрыть',
-wifi_clear_pw:'Удалить пароль и открыть сеть',wifi_auto_off:'Автовыключение WiFi через 3 минуты без подключения',
+wifi_auto_off:'Автовыключение WiFi через 3 минуты без подключения',
 wifi_save:'Сохранить и перезагрузить',wifi_reset:'Сброс настроек',
 wifi_tx:'Мощность передатчика WiFi',wifi_tx_hint:'Ниже мощность — меньше нагрев, но меньше дальность. По умолчанию 10 dBm. Применяется сразу.',
-wifi_ap_sec:'Точка доступа',wifi_tx_sec:'Мощность и нагрев',wifi_sta_sec:'Клиент (STA)',
+wifi_ap_sec:'Точка доступа',wifi_sta_sec:'Клиент (STA)',
 wifi_status_sec:'Состояние и режим',
 wifi_role_label:'Режим Wi-Fi',wifi_role_ap:'Точка доступа',wifi_role_sta:'Клиент',
 wifi_role_hint:'Режим и настройки точки доступа применяются после сохранения.',
 wifi_ap_backup:'Точка доступа (резерв) работает',
 wifi_ap_running:'Точка доступа работает',wifi_ap_off:'Точка доступа выключена',
-wifi_ap_hint:'IP, SSID и пароль применяются после «Сохранить и перезагрузить».',
-wifi_sta_hint:'Подключение к домашней сети применяется сразу, точка доступа продолжает работать.',
 wifi_sta_pw_ph:'пусто = открытая сеть',
-wifi_sta_title:'Подключение к внешней точке доступа (STA)',wifi_sta_ssid:'SSID внешней сети',wifi_sta_pw:'Пароль внешней сети',wifi_scan:'Найти сети',wifi_sta_connect:'Подключиться',wifi_sta_disconnect:'Отключиться',
+wifi_sta_ssid:'SSID внешней сети',wifi_sta_pw:'Пароль внешней сети',wifi_scan:'Найти сети',wifi_sta_connect:'Подключиться',wifi_sta_disconnect:'Отключиться',
 wifi_sta_off:'Внешняя сеть не подключена',wifi_sta_waiting:'Ожидание подключения к',wifi_sta_connected:'Подключено:',
-wifi_sta_fallback:'Если не удалось подключиться, автоматически включить точку доступа',
+wifi_sta_backup:'Если внешняя сеть недоступна, точка доступа включится сама.',wifi_sta_join_ap:'Внешняя сеть отключена. Подключитесь к точке доступа',
 wifi_scanning:'сканирование сетей...',wifi_scan_empty:'сети не найдены',wifi_scan_done:'найдено сетей:',
-wifi_sta_connecting:'подключение к внешней сети...',wifi_sta_connect_sent:'запрос на подключение отправлен',wifi_sta_ssid_required:'укажите SSID внешней сети',wifi_sta_disconnected:'внешняя сеть отключена',wifi_tx_applied:'мощность WiFi:',
+wifi_sta_connecting:'подключение к внешней сети...',wifi_sta_connect_sent:'запрос на подключение отправлен',wifi_sta_ssid_required:'укажите SSID внешней сети',wifi_tx_applied:'мощность WiFi:',
 ota_title:'Обновление',ota_pick:'Выбрать bin файл и прошить',ota_hint:'Прошивка или комбинированный файл «прошивка + звуки»',
 base_title:'Базовые настройки',base_reset:'Сброс к заводским',
 base_hint:'Сбрасывает ВСЁ: CV, Wi-Fi, громкости, имя, источник управления, звуковые слоты и калибровку BEMF. Звуковые файлы на хранилище сохраняются. Устройство перезагрузится.',
@@ -953,11 +940,10 @@ file_gt:'файл > ',unit_mb:'МБ',unit_kb:'КБ',unit_b:'Б',day_short:'д',
 upload_file:'Загрузка ',fw_written:'Прошивка записана, идёт перезагрузка...',ota_error:'Ошибка: ',ota_only_bin:'только .bin файлы',fw_uploaded:'прошивка загружена (',
 factory_confirm:'Сбросить ВСЕ настройки устройства к заводским?\nБудут стёрты CV, Wi-Fi, громкости, имя, источник управления, звуковые слоты и калибровка BEMF.\nЗвуковые файлы сохранятся.',
 reboot_factory:'заводские настройки, перезагрузка...',
-del_confirm_a:'Удалить трек из слота ',del_confirm_b:'? Файл будет удалён с платы.',slot_deleted_a:'трек слота #',slot_deleted_b:' удалён',deletion_slot:'удаление слота ',
-name_empty:'имя не может быть пустым',saved:'сохранено: ',
+name_empty:'имя не может быть пустым',name_long:'имя слишком длинное, не сохранено',st_no_active_project:'нет активной звуковой схемы',wifi_sta_switching:'Декодер переходит в сеть',wifi_sta_switch_hint:'Если страница перестала отвечать, подключитесь к этой сети или к точке доступа декодера',saved:'сохранено: ',
 reboot_no_answer:'Устройство не ответило после перезагрузки. Адрес: http://',emergency_log:'ЭКСТРЕННЫЙ СТОП',
 cv_was:'было ',cv_will_be:'станет ',cv_write_q:'Записать?',cv8_warn:'ВНИМАНИЕ: запись CV8 = 8 сбросит ВСЕ CV к заводским.\n\n',cv_wrote:'Записать CV ',cv_factory_confirm:'Сбросить ВСЕ CV к заводским значениям (адрес, кривая скорости, BEMF, таймаут)? Настройки Wi-Fi и звуки сохранятся.',cv_all_reset:'все CV сброшены к заводским',cv_reset_fail:'сброс к заводским: ',
-wifi_load_failed:'не удалось загрузить настройки',wifi_pw_conflict:'выберите новый пароль или удаление пароля',wifi_pw_short:'пароль точки доступа должен быть ≥ 8 символов',wifi_saving:'сохраняю настройки и перезагружаю...',wifi_saved_reboot:'настройки сохранены, перезагрузка...',wifi_reset_confirm:'Сбросить настройки WiFi к заводским и перезагрузить?',wifi_resetting:'сброс настроек и перезагрузка...',wifi_reset_reboot:'настройки сброшены, перезагрузка...',
+wifi_load_failed:'не удалось загрузить настройки',wifi_pw_short:'пароль точки доступа должен быть ≥ 8 символов',wifi_saving:'сохраняю настройки и перезагружаю...',wifi_saved_reboot:'настройки сохранены, перезагрузка...',wifi_reset_confirm:'Сбросить настройки WiFi к заводским и перезагрузить?',wifi_resetting:'сброс настроек и перезагрузка...',wifi_reset_reboot:'настройки сброшены, перезагрузка...',
 bemf_log_started:'калибровка запущена, не трогайте мотор',bemf_log_cal:'калибровка: ',bemf_log_reset:'сброс: ',bemf_log_cleared:'калибровка сброшена',bemf_log_cancel:'отмена: ',bemf_log_cancel_req:'отмена запрошена',bemf_on:'регулятор включён',bemf_off:'регулятор выключен, движение только по ШИМ'
 },
 en:{
@@ -967,22 +953,23 @@ offline_banner:'⚠ No connection to the device. Check the access point connecti
 theme_title:'Light / dark theme',theme_aria:'Toggle theme',
 lang_aria:'Switch language',lang_title:'Switch to Russian',
 ctrl_via:'Control via',src_rails:'Rails',src_web:'Web',
-ctrl_dc:'DC — analog control',ctrl_mode:'Mode',mode_hint:'DCC — digital control from the rails. DC — control by the voltage on the rails.',
-ctrl_hint_default:'Speed and function control come from the selected source.',
+mode_hint:'DCC — digital control from the rails. DC — control by the voltage on the rails.',
 ctrl_title:'Control',ctrl_speed:'Speed',
 dcc_step_mode:'DCC steps',dcc_step_14:'14 steps',dcc_step_28:'28 steps',dcc_step_128:'128 steps',
-motor_diag_title:'Motor mode',md_target:'Target',md_applied:'Applied',md_duty:'PWM',md_rail:'Rail',md_bemf:'BEMF',md_pid:'PID',md_tick:'Tick',md_inhibit:'Inhibit',md_dcc_prefix:'DCC: ',
+motor_diag_title:'Motor mode',md_target:'Target',md_applied:'Applied',md_duty:'PWM',md_rail:'Rail',md_bemf:'BEMF',md_pid:'PID',md_tick:'Tick',md_inhibit:'Inhibit',
 md_mode_idle:'IDLE',md_mode_start:'START',md_mode_accel:'ACCEL',md_mode_decel:'DECEL',md_mode_cruise:'CRUISE',md_mode_reverse:'REVERSE',md_mode_inhibited:'INHIBITED',md_mode_no_tick:'NO TICK',md_mode_unknown:'—',
 md_bemf_off:'off',md_bemf_open:'open-loop',md_bemf_closed:'closed-loop',md_yes:'yes',md_no:'no',
 ctrl_back:'◀ Reverse',ctrl_stop:'■ Stop',ctrl_emergency:'⛔ Emergency Stop',ctrl_fwd:'Forward ▶',
 hint_web:'Motor and function control come from the web interface.',
+estop_web:'Emergency stop is on. To drive again, press Stop or set the speed to 0.',
+estop_rails:'Emergency stop is on. To drive again, set the throttle to 0. On DC, hold 0 for one second.',
 hint_rails:'Control comes from the rails. DCC by default; enable «DC» to control from track voltage.',
 info_title:'Information',info_device:'Device',info_placeholder:'LOCOMOTIVE',save:'Save',
 info_fw:'Firmware version',info_addr:'Address',info_state:'State',
 set_nav_aria:'Settings sections',grp_motion:'Motion',grp_sound:'Configuration',grp_settings:'Settings',grp_service:'Service',
-nav_bemf:'BEMF calibration',nav_mode:'Control mode',nav_snd:'Sounds',nav_mixes:'Mixes',nav_schemes:'Block Scheme Constructor',nav_pack_import:'Import sounds & scheme',nav_pack_export:'Export sounds & scheme',nav_cv:'CV',nav_wifi:'Wi-Fi',nav_ota:'Update',nav_bemf_base:'Basic settings',nav_log:'Log',
+nav_bemf:'BEMF calibration',nav_mode:'Control mode',nav_snd:'Sounds',nav_schemes:'Block Scheme Constructor',nav_pack_import:'Import sounds & scheme',nav_pack_export:'Export sounds & scheme',nav_cv:'CV',nav_wifi:'Wi-Fi',nav_ota:'Update',nav_bemf_base:'Basic settings',nav_log:'Log',
 uptime_label:'Uptime:',
-bemf_use:'Use BEMF for the motor',bemf_calibrate:'Calibrate',bemf_reset:'Reset',bemf_cancel:'Cancel',bemf_mode_auto:'Standard (AUTO, PWM sweep)',bemf_apply_pid:'Apply recommended PID',bemf_profile_points:'Curve points',bemf_profile_sweep:'Sweep steps',bemf_profile_points_auto:'AUTO',bemf_profile_hint:'AUTO stores a smoothed monotonic curve of up to 16 points from speed 1 to 126. The low anchor is the measured BEMF at the first movement; the top is the stable section, not a single maximum. The sweep stops at the BEMF ceiling (90 % rail); the PID runs from the first movement.',bemf_log_wait:'The step log appears during the sweep.',md_bemf_sensor:'BEMF sensor',bemf_low_title:'Minimum stable crawl',bemf_low_run:'Run PWM',bemf_low_stop:'Stop',bemf_low_save:'Save start and calibrate',bemf_low_hint:'Find the lowest percentage where the motor rotates steadily, then save: CV2 becomes the start PWM (duty/4) and AUTO calibration starts from that threshold. The run is held for up to 5 s and refreshed while this page is open.',bemf_low_saved:'Crawl threshold saved',bemf_low_run_on:'PWM test on',bemf_low_run_off:'PWM test stopped',wiz_step1:'Start',wiz_step2:'Minimum crawl',wiz_step3:'Auto calibration',wiz_step4:'Result',wiz_start:'Start calibration',wiz_factory:'Factory',wiz_start_hint:'A new calibration overwrites the stored values. Factory restores the built-in BEMF curve (CV2 is unchanged).',wiz_low_hint:'Raise PWM until the motor rotates steadily, then press Next: the threshold is saved to CV2 and auto calibration starts. Below 8 % PWM is emitted as pulse packets.',wiz_loop_open:'BEMF loop open',wiz_low_save:'Next',wiz_cancel:'Cancel',wiz_back:'Back',wiz_low_rails:'The PWM test is unavailable with rail control.',wiz_switch_web:'Switch to Web',wiz_packets:'packets',wiz_retry:'Retry',wiz_res_start_failed:'Calibration did not start',wiz_auto_hint:'Step 3. Auto calibration starts automatically: PWM sweep, settle-window search, PID and result storage.',wiz_auto_start:'Run auto calibration',wiz_auto_retry:'Retry auto calibration',wiz_auto_starting:'Starting auto calibration…',wiz_saved_note:'Done. Results were saved; the BEMF loop is enabled and uses the calibrated curve. A new calibration overwrites them.',wiz_res_low_lbl:'Minimum crawl',wiz_res_curve_lbl:'BEMF curve',wiz_low_bemf_lbl:'BEMF at start',wiz_low_b1b2_lbl:'B1 / B2 (pin)',wiz_low_mode_lbl:'PWM mode',wiz_low_mode_cont:'continuous',wiz_new:'New calibration',wiz_done:'Done',wiz_confirm_new:'Start a new calibration? The stored curve will be deleted.',wiz_confirm_factory:'Restore factory settings? The stored BEMF curve will be deleted; CV2 is unchanged.',wiz_current_stored:'Stored',wiz_current_factory:'Factory (built-in curve)',wiz_saved_low:'Start',wiz_sensor:'Sensor',wiz_started:'Calibration started',wiz_reset_done:'Factory settings restored',bemf_mode_stored:'Current curve',bemf_profile_title:'BEMF calibration parameters',bemf_profile_mode:'Mode',bemf_profile_points:'Curve points',bemf_profile_stalled:'Skipped',bemf_profile_ceiling:'BEMF ceiling',bemf_profile_first:'First BEMF signal',bemf_profile_pwm:'BEMF PWM (first/last)',bemf_profile_sensor:'BEMF sensor',bemf_profile_window:'BEMF window',bemf_profile_dwell:'Dwell',bemf_profile_unit_us:'µs',bemf_profile_settle:'Average settle',bemf_profile_gain:'BEMF slope',bemf_profile_pid:'PID (Kp/Ki/Kd)',bemf_profile_quality:'Quality',bemf_profile_applied:'PID in CV54..56',bemf_profile_yes:'yes',bemf_profile_no:'no',bemf_profile_unit_ms:'ms',bemf_profile_unit_gain:'mV/duty',
+bemf_use:'Use BEMF for the motor',bemf_cancel:'Cancel',bemf_mode_auto:'Standard (AUTO, PWM sweep)',bemf_apply_pid:'Apply recommended PID',bemf_profile_points:'Curve points',bemf_profile_sweep:'Sweep steps',bemf_profile_hint:'AUTO stores a smoothed monotonic curve of up to 16 points from speed 1 to 126. The low anchor is the measured BEMF at the first movement; the top is the stable section, not a single maximum. The sweep stops at the BEMF ceiling (90 % rail); the PID runs from the first movement.',bemf_log_wait:'The step log appears during the sweep.',md_bemf_sensor:'BEMF sensor',bemf_low_run:'Run PWM',bemf_low_stop:'Stop',bemf_low_save:'Save start and calibrate',bemf_low_saved:'Crawl threshold saved',bemf_low_run_on:'PWM test on',bemf_low_run_off:'PWM test stopped',wiz_step1:'Start',wiz_step2:'Minimum crawl',wiz_step3:'Auto calibration',wiz_step4:'Result',wiz_start:'Start calibration',wiz_factory:'Factory',wiz_low_hint:'Raise PWM until the motor rotates steadily, then press Next: the threshold is saved to CV2 and auto calibration starts. Below 8 % PWM is emitted as pulse packets.',wiz_low_save:'Next',wiz_cancel:'Cancel',wiz_back:'Back',wiz_low_rails:'The PWM test is unavailable with rail control.',wiz_switch_web:'Switch to Web',wiz_packets:'packets',wiz_retry:'Retry',wiz_res_start_failed:'Calibration did not start',wiz_auto_hint:'Step 3. Auto calibration starts automatically: PWM sweep, settle-window search, PID and result storage.',wiz_auto_retry:'Retry auto calibration',wiz_auto_starting:'Starting auto calibration…',wiz_saved_note:'Done. Results were saved; the BEMF loop is enabled and uses the calibrated curve. A new calibration overwrites them.',wiz_res_low_lbl:'Minimum crawl',wiz_res_curve_lbl:'BEMF curve',wiz_low_bemf_lbl:'BEMF at start',wiz_low_b1b2_lbl:'B1 / B2 (pin)',wiz_low_mode_lbl:'PWM mode',wiz_low_mode_cont:'continuous',wiz_done:'Done',wiz_confirm_new:'Start a new calibration? The stored curve will be deleted.',wiz_current_stored:'Stored',wiz_current_factory:'Factory (built-in curve)',wiz_saved_low:'Start',wiz_started:'Calibration started',bemf_mode_stored:'Current curve',bemf_profile_title:'BEMF calibration parameters',bemf_profile_mode:'Mode',bemf_profile_points:'Curve points',bemf_profile_stalled:'Skipped',bemf_profile_ceiling:'BEMF ceiling',bemf_profile_first:'First BEMF signal',bemf_profile_pwm:'BEMF PWM (first/last)',bemf_profile_sensor:'BEMF sensor',bemf_profile_window:'BEMF window',bemf_profile_dwell:'Dwell',bemf_profile_unit_us:'µs',bemf_profile_settle:'Average settle',bemf_profile_gain:'BEMF slope',bemf_profile_pid:'PID (Kp/Ki/Kd)',bemf_profile_quality:'Quality',bemf_profile_applied:'PID in CV54..56',bemf_profile_yes:'yes',bemf_profile_no:'no',bemf_profile_unit_ms:'ms',bemf_profile_unit_gain:'mV/duty',
 bemf_status_idle:'Status: —',
 bemf_lbl_idle:'Calibration has not been run',bemf_lbl_running:'Calibration in progress, do not touch the motor...',bemf_lbl_saving:'Saving calibration...',bemf_lbl_succeeded:'New calibration completed and stored',bemf_lbl_cancelled:'Calibration cancelled',bemf_lbl_failed:'Calibration failed',
 bemf_phase_preflight:'rest and BEMF sensor check...',bemf_phase_window:'selecting the sample window...',bemf_phase_curve:'measuring the curve...',bemf_phase_saving:'saving...',
@@ -995,32 +982,28 @@ bemf_step:'Calibration: step ',bemf_step_of:' of ',
 bemf_confirm_clear:'Reset the stored BEMF calibration?',
 snd_title:'Sounds',free_prefix:'Free external memory: ',free_space_idle:'Free external memory: —',refresh:'Refresh',stop:'■ Stop',
 pack_uploading:'pack ',pack_done:'pack uploaded, sounds: ',pack_scheme_loaded:' + sound scheme',pack_empty:'no sounds on the device',lib_play:'Play',col_num:'No.',file_col:'File',vol_col:'Volume',play_target:'Playback:',play_pc:'On computer',play_decoder:'On decoder',pack_bad_ext:'expected an .asp file: ',pack_hint:'.asp is the sound-pack & scheme container (IMA ADPCM/PCM16 + scheme.json)',size_col:'Size',lib_search_ph:'Search sound...',lib_loading:'Loading sounds...',
-cat_engine:'engine',cat_effects:'effects',cat_short_engine:'ENG',cat_short_effect:'FX',
-cat_engine_title:'Engine (uses «Engine» volume)',cat_effect_title:'Effect (uses «Effects» volume)',
 upload_wav:'Upload WAV',del_track_title:'Delete sound',del_sound_confirm:'Delete sound "',del_sound_confirm_b:'" from the device?',
-pw_export_msg:'Password for export (at least 8 characters):',pw_import_msg:'This sound pack is password-protected. Enter password to import:',pw_wrong:'wrong password or damaged sound pack',pw_short:'password must be at least 8 characters',pw_min_hint:'At least {n} characters: {cur}/{n}',pack_legacy_warn:'legacy pack protection; re-save with a new password',pack_checking:'checking password...',pack_exporting:'Exporting sounds & scheme...',pack_export_title:'Export sounds & scheme',pack_export_sub_used:'Sounds used by the scheme: ',pack_export_sub_all:'No scheme selected — exporting all sounds: ',pack_export_preparing:'preparing…',pack_export_encrypt:'encrypting pack…',pack_exported:'Sounds & scheme saved: ',pack_stats_title:'Sound pack & scheme',pack_save_title:'Save sound pack & scheme?',pack_export_btn:'Save',pack_export_too_big:'The pack is larger than 15 MB. It can still be saved, but it cannot be imported into the decoder: remove some sounds or re-encode them as ADPCM.',pack_exported_big:'Pack saved, but it is larger than 15 MB: it cannot be imported into the decoder.',pack_export_cancelled:'export cancelled',pack_stat_sounds:'Sounds',pack_stat_size:'Pack size',pack_stat_audio:'Audio',pack_stat_format:'Format',pack_stat_rate:'Sample rate',pack_stat_scheme:'Sound scheme',pack_stat_pw:'Password',pack_pw_yes:'yes',pack_pw_no:'no',pack_scheme_none:'none',pack_import_btn:'Import',pack_replace_warn:'WARNING: the current sounds and scheme on the device will be replaced.',pack_replace_warn_sounds:'WARNING: the current sounds on the device will be replaced; the sound scheme is kept.',pack_invalid:'invalid sound pack: ',pack_err_header:'corrupted header',pack_err_version:'unsupported version',pack_err_index:'corrupted index',pack_err_entry:'invalid sound entry: ',pack_err_adpcm_stereo:'stereo ADPCM is not supported: ',pack_compressed:'compressed to ADPCM: ',pack_repaired:'repaired malformed entries: ',pack_err_name:'invalid sound name',pack_err_dup:'duplicate sound name: ',pack_err_bounds:'payload outside the file',pack_err_size:'data size mismatch',pack_err_no_audio:'pack contains no sound files',pack_err_scheme:'corrupted sound scheme',pack_err_missing:'scheme references a missing sound: ',pack_err_library_big:'the library has more than 560 sounds, cannot export: ',pack_states:'states',pack_transitions:'transitions',pack_effects:'effects',hz:'Hz',wav_bad_ext:'expected a .wav file: ',wav_uploaded:'uploaded sound: ',
+pw_export_msg:'Password for export (at least 8 characters):',pw_import_msg:'This sound pack is password-protected. Enter password to import:',pw_wrong:'wrong password or damaged sound pack',pw_short:'password must be at least 8 characters',pw_min_hint:'At least {n} characters: {cur}/{n}',pack_legacy_warn:'legacy pack protection; re-save with a new password',pack_checking:'checking password...',pack_exporting:'Exporting sounds & scheme...',pack_export_title:'Export sounds & scheme',pack_export_sub_used:'Sounds used by the scheme: ',pack_export_sub_all:'No scheme selected — exporting all sounds: ',pack_export_preparing:'preparing…',pack_export_encrypt:'encrypting pack…',pack_exported:'Sounds & scheme saved: ',pack_stats_title:'Sound pack & scheme',pack_save_title:'Save sound pack & scheme?',pack_export_btn:'Save',pack_export_too_big:'The pack is larger than 15 MB. It can still be saved, but it cannot be imported into the decoder: remove some sounds or re-encode them as ADPCM.',pack_exported_big:'Pack saved, but it is larger than 15 MB: it cannot be imported into the decoder.',pack_export_cancelled:'export cancelled',pack_stat_sounds:'Sounds',pack_stat_size:'Pack size',pack_stat_audio:'Audio',pack_stat_format:'Format',pack_stat_rate:'Sample rate',pack_stat_scheme:'Sound scheme',pack_stat_pw:'Password',pack_pw_yes:'yes',pack_pw_no:'no',pack_scheme_none:'none',pack_import_btn:'Import',pack_replace_warn:'WARNING: the current sounds and scheme on the device will be replaced.',pack_replace_warn_sounds:'WARNING: the current sounds on the device will be replaced; the sound scheme is kept.',pack_invalid:'invalid sound pack: ',pack_err_header:'corrupted header',pack_err_version:'unsupported version',pack_err_index:'corrupted index',pack_err_entry:'invalid sound entry: ',pack_err_adpcm_stereo:'stereo ADPCM is not supported: ',pack_compressed:'compressed to ADPCM: ',pack_repaired:'repaired malformed entries: ',pack_err_name:'invalid sound name',pack_err_long:'sound name is longer than 59 bytes, rename the file: ',pack_err_dup:'duplicate sound name: ',pack_err_bounds:'payload outside the file',pack_err_size:'data size mismatch',pack_err_no_audio:'pack contains no sound files',pack_err_scheme:'corrupted sound scheme',pack_err_missing:'scheme references a missing sound: ',pack_err_library_big:'the library has more than 560 sounds, cannot export: ',pack_states:'states',pack_transitions:'transitions',pack_effects:'effects',hz:'Hz',wav_bad_ext:'expected a .wav file: ',wav_uploaded:'uploaded sound: ',
 cv_title:'CV',cv_num:'CV number',cv_value:'Value',cv_write:'Write',cv_factory:'Reset CV to factory defaults',cv_search_ph:'Search CV...',cv_show_table:'Table CV67..94',
 nothing_found:'Nothing found',readonly:'is read-only',
 wifi_title:'WiFi settings',wifi_ip:'Access point IP address',wifi_ssid:'Access point name (SSID)',
 wifi_pw:'New access point password',wifi_pw_ph:'≥8 characters; empty = no password',pw_show:'Show',pw_hide:'Hide',
-wifi_clear_pw:'Remove password and open the network',wifi_auto_off:'Turn WiFi off after 3 minutes without a connection',
+wifi_auto_off:'Turn WiFi off after 3 minutes without a connection',
 wifi_save:'Save and reboot',wifi_reset:'Reset settings',
 wifi_tx:'WiFi transmitter power',wifi_tx_hint:'Lower power means less heat but shorter range. Default is 10 dBm. Applied immediately.',
-wifi_ap_sec:'Access point',wifi_tx_sec:'Power and heat',wifi_sta_sec:'Client (STA)',
+wifi_ap_sec:'Access point',wifi_sta_sec:'Client (STA)',
 wifi_status_sec:'Status and mode',
 wifi_role_label:'Wi-Fi mode',wifi_role_ap:'Access point',wifi_role_sta:'Client',
 wifi_role_hint:'The mode and access point settings are applied after saving.',
 wifi_ap_backup:'Access point (backup) is running',
 wifi_ap_running:'Access point is running',wifi_ap_off:'Access point is off',
-wifi_ap_hint:'IP, SSID and password are applied after “Save and reboot”.',
-wifi_sta_hint:'The home network connection is applied immediately; the access point keeps running.',
 wifi_sta_pw_ph:'empty = open network',
-wifi_sta_title:'Join an upstream access point (STA)',wifi_sta_ssid:'Upstream network SSID',wifi_sta_pw:'Upstream password',
+wifi_sta_ssid:'Upstream network SSID',wifi_sta_pw:'Upstream password',
 wifi_scan:'Scan networks',wifi_sta_connect:'Connect',wifi_sta_disconnect:'Disconnect',
 wifi_sta_off:'Upstream network is not connected',wifi_sta_waiting:'Waiting for connection to',wifi_sta_connected:'Connected:',
-wifi_sta_fallback:'If the connection fails, turn the access point on automatically',
+wifi_sta_backup:'If the upstream network is unavailable, the access point turns on by itself.',wifi_sta_join_ap:'Upstream network disconnected. Join the access point',
 wifi_scanning:'scanning networks...',wifi_scan_empty:'no networks found',wifi_scan_done:'networks found:',
-wifi_sta_connecting:'connecting to the upstream network...',wifi_sta_connect_sent:'connection request sent',wifi_sta_ssid_required:'enter the upstream SSID',wifi_sta_disconnected:'upstream network disconnected',wifi_tx_applied:'WiFi power:',
+wifi_sta_connecting:'connecting to the upstream network...',wifi_sta_connect_sent:'connection request sent',wifi_sta_ssid_required:'enter the upstream SSID',wifi_tx_applied:'WiFi power:',
 ota_title:'Update',ota_pick:'Choose a .bin file and flash',ota_hint:'Firmware or combined «firmware + sounds» file',
 base_title:'Basic settings',base_reset:'Factory reset',
 base_hint:'Resets EVERYTHING: CVs, Wi-Fi, volumes, name, control source, sound slots and BEMF calibration. Sound files on the storage are kept. The device will reboot.',
@@ -1036,11 +1019,10 @@ file_gt:'file > ',unit_mb:'MB',unit_kb:'KB',unit_b:'B',day_short:'d',
 upload_file:'Uploading ',fw_written:'Firmware written, rebooting...',ota_error:'Error: ',ota_only_bin:'only .bin files',fw_uploaded:'firmware uploaded (',
 factory_confirm:'Reset ALL device settings to factory defaults?\nCVs, Wi-Fi, volumes, name, control source, sound slots and BEMF calibration will be erased.\nSound files are kept.',
 reboot_factory:'factory settings, rebooting...',
-del_confirm_a:'Delete the track from slot ',del_confirm_b:'? The file will be deleted from the board.',slot_deleted_a:'track in slot #',slot_deleted_b:' deleted',deletion_slot:'delete slot ',
-name_empty:'name cannot be empty',saved:'saved: ',
+name_empty:'name cannot be empty',name_long:'name is too long, not saved',st_no_active_project:'no active sound scheme',wifi_sta_switching:'The decoder is moving to network',wifi_sta_switch_hint:'If this page stops responding, join that network or the decoder access point',saved:'saved: ',
 reboot_no_answer:'Device did not respond after reboot. Address: http://',emergency_log:'EMERGENCY STOP',
 cv_was:'was ',cv_will_be:'will be ',cv_write_q:'Write?',cv8_warn:'WARNING: writing CV8 = 8 will reset ALL CVs to factory defaults.\n\n',cv_wrote:'Write CV ',cv_factory_confirm:'Reset ALL CVs to factory defaults (address, speed curve, BEMF, timeout)? Wi-Fi settings and sounds are kept.',cv_all_reset:'all CVs reset to factory defaults',cv_reset_fail:'reset to factory: ',
-wifi_load_failed:'failed to load settings',wifi_pw_conflict:'choose a new password or password removal',wifi_pw_short:'the access point password must be ≥ 8 characters',wifi_saving:'saving settings and rebooting...',wifi_saved_reboot:'settings saved, rebooting...',wifi_reset_confirm:'Reset WiFi settings to factory defaults and reboot?',wifi_resetting:'resetting settings and rebooting...',wifi_reset_reboot:'settings reset, rebooting...',
+wifi_load_failed:'failed to load settings',wifi_pw_short:'the access point password must be ≥ 8 characters',wifi_saving:'saving settings and rebooting...',wifi_saved_reboot:'settings saved, rebooting...',wifi_reset_confirm:'Reset WiFi settings to factory defaults and reboot?',wifi_resetting:'resetting settings and rebooting...',wifi_reset_reboot:'settings reset, rebooting...',
 bemf_log_started:'calibration started, do not touch the motor',bemf_log_cal:'calibration: ',bemf_log_reset:'reset: ',bemf_log_cleared:'calibration reset',bemf_log_cancel:'cancel: ',bemf_log_cancel_req:'cancel requested',bemf_on:'regulator enabled',bemf_off:'regulator disabled, PWM-only motion'
 }
 };
@@ -1240,9 +1222,9 @@ var rebooting=false,rebootRevision=0;
 var activeCv=1;
 var cvValues={};
 var statusTimer=null;
-var dccSpeedMode=128,motorDiagTimer=null;
+var dccSpeedMode=128,motorDiagTimer=null,motorDiagOn=false;
 var statusBusy=false;
-var logSeq=0;
+var logSeq=0,logBoot=null;
 
 /* status poll */
 async function refreshStatus(){
@@ -1283,7 +1265,10 @@ async function refreshStatus(){
     if(d4&&d4.ok)applyAudioStatus(d4);
     if(document.hidden||uploadBusy||rebooting)return;
     var dl=await api('/api/log?since='+logSeq,{timeout:3000});
-    if(dl&&dl.ok){
+    var rebooted=dl&&dl.ok&&logBoot!==null&&dl.boot!==logBoot;
+    if(dl&&dl.ok&&dl.boot!=null)logBoot=dl.boot;
+    if(rebooted)logSeq=0; /* numbering restarted: the next poll reads from the start */
+    else if(dl&&dl.ok){
       if(dl.entries){
         for(var j=0;j<dl.entries.length;j++){
           var ev=dl.entries[j];
@@ -1305,6 +1290,7 @@ document.addEventListener('visibilitychange',function(){
   else if(!rebooting){
     if(uploadBusy)startUpPoll();else{startStatusPoll();startHeartbeat();refreshStatus();}
     if(bemfPollActive&&!uploadBusy)bemfStartPoll();
+    scheduleMotorDiagPoll();
   }
 });
 
@@ -1908,8 +1894,17 @@ function _motorModeLabel(d){
   var label=t(key);
   return (label&&label!==key)?label:((d&&d.modeName)?String(d.modeName).toUpperCase():'—');
 }
+/* the emergency stop is held until the active throttle is set to zero */
+function renderEstop(on){
+  var el=byId('estop_note');if(!el)return;
+  var key=state.control_source==='web'?'estop_web':'estop_rails';
+  var text=on?t(key):'';
+  if(el.textContent!==text)el.textContent=text;
+  el.style.display=on?'':'none';
+}
 function renderMotorDiag(d){
   if(!d||!d.ok)return;
+  renderEstop(d.estop===true);
   var modeName=String(d.modeName||'');
   var badge=byId('md_mode');
   if(badge){
@@ -1942,15 +1937,15 @@ async function pollMotorDiag(){
   try{var d=await api('/api/motor',{timeout:2000});renderMotorDiag(d);}catch(e){}
 }
 function scheduleMotorDiagPoll(){
-  if(motorDiagTimer)return;
+  if(motorDiagTimer||!motorDiagOn||document.hidden)return;
   motorDiagTimer=setTimeout(async function(){
     motorDiagTimer=null;
-    if(!document.hidden)await pollMotorDiag();
-    if(!document.hidden)scheduleMotorDiagPoll();
+    await pollMotorDiag();
+    scheduleMotorDiagPoll();
   },500);
 }
-function startMotorDiagPoll(){scheduleMotorDiagPoll();}
-function stopMotorDiagPoll(){if(motorDiagTimer){clearTimeout(motorDiagTimer);motorDiagTimer=null;}}
+function startMotorDiagPoll(){motorDiagOn=true;scheduleMotorDiagPoll();}
+function stopMotorDiagPoll(){motorDiagOn=false;if(motorDiagTimer){clearTimeout(motorDiagTimer);motorDiagTimer=null;}}
 function renderDccLive(d){
   var el=byId('dcc_live');if(!el)return;
   if(!d){el.textContent='DCC: —';return;}
@@ -2003,7 +1998,7 @@ function setStop(){
 }
 function emergencyStop(){
   clearTimeout(speedTimer);speedTimer=null;
-  motorRevision++;motorPending=0;
+  motorRevision++;
   state.motor.speed=0;
   for(var f=0;f<=28;f++)state.fnStates[f]=false;
   renderMotor();renderFunctions();
@@ -2655,8 +2650,9 @@ function parseAspPack(bytes){
     var nlen=bytes[pos],vol=bytes[pos+1],ch=bytes[pos+2],bits=bytes[pos+3];
     var rate=dv.getUint32(pos+4,true),off=dv.getUint32(pos+8,true),len=dv.getUint32(pos+12,true);
     pos+=16;
-    if(nlen<1||nlen>63||pos+nlen>dataOff)throw new Error(t('pack_err_index'));
+    if(nlen<1||pos+nlen>dataOff)throw new Error(t('pack_err_index'));
     var name=utf8DecodeBytes(bytes.subarray(pos,pos+nlen));
+    if(nlen>59)throw new Error(t('pack_err_long')+name);
     pos+=nlen;
     if(!name||name.indexOf('\0')>=0||/[\/\\]/.test(name)||name==='.'||name==='..')throw new Error(t('pack_err_name'));
     if(vol>100)throw new Error(t('pack_err_entry'));
@@ -3087,7 +3083,7 @@ async function exportSoundPack(){
     if(entries.length>560)throw new Error(t('pack_err_index'));
     var audioCount=0,audioPayload=0;
     for(var q=0;q<entries.length;q++){
-      if(utf8Bytes(entries[q].name).length>63)throw new Error(t('pack_err_name')+entries[q].name);
+      if(utf8Bytes(entries[q].name).length>59)throw new Error(t('pack_err_long')+entries[q].name);
       if(entries[q].bits){audioCount++;audioPayload+=entries[q].data.length;}
     }
     var nameBytesList=entries.map(function(e){return utf8Bytes(e.name);});
@@ -3255,14 +3251,14 @@ async function uploadPack(input){
 /* CV */
 var cvDB=[
   {index:1,name:{ru:'Основной адрес',en:'Primary address'},value:3,desc:{ru:'Короткий адрес локомотива (1..127)',en:'Short locomotive address (1..127)'}},
-  {index:2,name:{ru:'Стартовая скорость',en:'Starting speed'},value:0,desc:{ru:'Уровень ШИМ на 1-й ступени (0..255)',en:'PWM level at speed step 1 (0..255)'}},
+  {index:2,name:{ru:'Стартовая скорость',en:'Starting speed'},value:23,desc:{ru:'Уровень ШИМ на 1-й ступени (0..255); заводское 23 (92/1023)',en:'PWM level at speed step 1 (0..255); factory 23 (92/1023)'}},
   {index:3,name:{ru:'Разгон',en:'Acceleration'},value:0,desc:{ru:'Время разгона 0..max, секунды (0=без инерции)',en:'Acceleration time 0..max, seconds (0=no inertia)'}},
   {index:4,name:{ru:'Торможение',en:'Deceleration'},value:0,desc:{ru:'Время торможения max..0, секунды (0=без инерции)',en:'Deceleration time max..0, seconds (0=no inertia)'}},
   {index:5,name:{ru:'Максимальная скорость',en:'Maximum speed'},value:255,desc:{ru:'Максимальный уровень ШИМ (255=полная)',en:'Maximum PWM level (255=full)'}},
   {index:6,name:{ru:'Средняя скорость',en:'Mid speed'},value:128,desc:{ru:'Уровень ШИМ в середине кривой (по умолчанию 128 = половина)',en:'PWM level at the middle of the curve (default 128 = half)'}},
-  {index:7,name:{ru:'Версия',en:'Version'},value:1,desc:{ru:'Версия декодера (только чтение)',en:'Decoder version (read-only)'}},
+  {index:7,name:{ru:'Версия',en:'Version'},value:38,desc:{ru:'Версия декодера (только чтение)',en:'Decoder version (read-only)'}},
   {index:8,name:{ru:'Производитель',en:'Manufacturer'},value:0,vendor:'Additipus',desc:{ru:'Чтение: ID производителя. Запись значения 8 = сброс CV к заводским',en:'Read: manufacturer ID. Writing 8 = reset CVs to factory defaults'}},
-  {index:11,name:{ru:'Таймаут пакетов',en:'Packet timeout'},value:0,desc:{ru:'Остановка при пропаже DCC-пакетов: значение x 20 мс (0=выкл)',en:'Stop when DCC packets are lost: value x 20 ms (0=off)'}},
+  {index:11,name:{ru:'Таймаут пакетов',en:'Packet timeout'},value:20,desc:{ru:'Остановка при пропаже DCC-пакетов: значение × 0,5 с (0=выкл)',en:'Stop when DCC packets are lost: value × 0.5 s (0=off)'}},
   {index:12,name:{ru:'Источник питания',en:'Power source'},value:0,desc:{ru:'CV12: альтернативный источник питания (хранится; аналог включается битом 2 CV29)',en:'CV12: alternate power source (stored; analog is enabled by CV29 bit 2)'}},
   {index:13,name:{ru:'Аналоговые функции F1–F8',en:'Analog functions F1–F8'},value:0,desc:{ru:'CV13: функции при аналоговом питании (хранится, не используется)',en:'CV13: functions on analog power (stored, unused)'}},
   {index:14,name:{ru:'Аналоговые функции F9–F12',en:'Analog functions F9–F12'},value:0,desc:{ru:'CV14: функции F9–F12 при аналоговом питании (хранится, не используется)',en:'CV14: F9–F12 functions on analog power (stored, unused)'}},
@@ -3284,10 +3280,10 @@ var cvDB=[
   {index:95,name:{ru:'Подстройка назад',en:'Reverse trim'},value:128,desc:{ru:'CV95: подстройка ШИМ назад (128=100%)',en:'CV95: reverse PWM trim (128=100%)'}},
   {index:105,name:{ru:'Пользовательский ID 1',en:'User ID 1'},value:0,desc:{ru:'CV105: пользовательский идентификатор (хранится)',en:'CV105: user identifier (stored)'}},
   {index:106,name:{ru:'Пользовательский ID 2',en:'User ID 2'},value:0,desc:{ru:'CV106: пользовательский идентификатор (хранится)',en:'CV106: user identifier (stored)'}},
-  {index:63,name:{ru:'Громкость (общая)',en:'Volume (master)'},value:20,desc:{ru:'Общая громкость звука (алиас мастер-громкости), 0..255',en:'Overall sound volume (alias of master volume), 0..255'}},
-  {index:114,name:{ru:'Звук: разгон звука (устарело)',en:'Sound: acceleration (legacy)'},value:57,desc:{ru:'Резерв: раньше задавал rate двигателя; в 0.12 не используется (rate задаётся в блоке)',en:'Reserved: used to set the engine rate; unused in 0.12 (rate is authored per state)'}},
-  {index:115,name:{ru:'Звук: звонок (устарело)',en:'Sound: bell rate (legacy)'},value:5,desc:{ru:'Резерв: раньше задавал rate звонка; в 0.12 не используется',en:'Reserved: used to set the bell rate; unused in 0.12'}},
-  {index:116,name:{ru:'Звук: тормоз (устарело)',en:'Sound: brake rate (legacy)'},value:30,desc:{ru:'Резерв: раньше задавал rate динамического тормоза; в 0.12 не используется',en:'Reserved: used to set the dynamic-brake rate; unused in 0.12'}},
+  {index:63,name:{ru:'Громкость (общая)',en:'Volume (master)'},value:51,desc:{ru:'Общая громкость звука (алиас мастер-громкости), 0..255; заводское 51 = 20 %',en:'Overall sound volume (alias of master volume), 0..255; factory 51 = 20 %'}},
+  {index:114,name:{ru:'Звук: разгон звука (устарело)',en:'Sound: acceleration (legacy)'},value:57,desc:{ru:'Резерв: раньше задавал rate двигателя; в текущей версии не используется (rate задаётся в блоке)',en:'Reserved: used to set the engine rate; unused in the current version (rate is authored per state)'}},
+  {index:115,name:{ru:'Звук: звонок (устарело)',en:'Sound: bell rate (legacy)'},value:5,desc:{ru:'Резерв: раньше задавал rate звонка; в текущей версии не используется',en:'Reserved: used to set the bell rate; unused in the current version'}},
+  {index:116,name:{ru:'Звук: тормоз (устарело)',en:'Sound: brake rate (legacy)'},value:30,desc:{ru:'Резерв: раньше задавал rate динамического тормоза; в текущей версии не используется',en:'Reserved: used to set the dynamic-brake rate; unused in the current version'}},
   {index:54,name:{ru:'BEMF PID — Kp',en:'BEMF PID — Kp'},value:128,desc:{ru:'Пропорциональный коэффициент регулятора BEMF (0=BEMF выкл, 255=максимум)',en:'BEMF regulator proportional gain (0=BEMF off, 255=max)'}},
   {index:55,name:{ru:'BEMF PID — Ki',en:'BEMF PID — Ki'},value:60,desc:{ru:'Интегральный коэффициент регулятора BEMF',en:'BEMF regulator integral gain'}},
   {index:56,name:{ru:'BEMF PID — Kd',en:'BEMF PID — Kd'},value:32,desc:{ru:'Дифференциальный коэффициент регулятора BEMF',en:'BEMF regulator derivative gain'}},
@@ -3409,6 +3405,8 @@ async function writeCv(index){
     if(wf)wf.value=cvValues[target];
     if(target===activeCv)byId('cv_quick_value').value=cvValues[target];
     log(t('tag_cv'),t('cv_wrote')+target+' = '+value+' OK');
+    /* CV8 resets every CV; CV1 also clears CV19 and the long-address bit. */
+    if(target===8||target===1)await loadCvValues();
   }catch(e){log(t('tag_cv'),t('cv_wrote')+target+': '+e.message);}
 }
 function writeActiveCv(){writeCv(activeCv);}
@@ -3424,7 +3422,7 @@ async function cvFactoryReset(){
 
 /* wifi settings */
 var wifiLoaded=false;
-var wifiRole=0;
+var wifiRole=0,wifiState=null;
 function setWifiRole(role){
   wifiRole=role?1:0;
   var apBtn=byId('wifi_role_ap'),staBtn=byId('wifi_role_sta');
@@ -3453,11 +3451,11 @@ async function loadWifi(){
   try{
     var d=await api('/api/wifi');
     if(!d||!d.ok){log(t('tag_wifi'),t('wifi_load_failed'));return;}
+    wifiState=d;
     byId('wifi_ap_ip').value=(d.ap_ip&&d.ap_ip!=='0.0.0.0')?d.ap_ip:'192.168.100.1';
     if(d.ap_ssid)byId('wifi_ap_ssid').value=d.ap_ssid;
     byId('wifi_tx_dbm').value=String(Number(d.tx_dbm)||10);
     byId('wifi_auto_off').checked=(Number(d.auto_off_min)||0)>0;
-    byId('wifi_sta_fallback').checked=(Number(d.sta_fallback)||0)>0;
     if(d.sta_ssid)byId('wifi_sta_ssid').value=d.sta_ssid;
     byId('wifi_sta_password').value='';
     byId('wifi_sta_password').type='password';
@@ -3503,7 +3501,6 @@ function wifiQuery(){
   if(apPw)p+='&ap_password='+encodeURIComponent(apPw);
   else p+='&ap_password_clear=1';
   p+='&auto_off_min='+(byId('wifi_auto_off').checked?3:0);
-  p+='&sta_fallback='+(byId('wifi_sta_fallback').checked?1:0);
   p+='&role='+wifiRole;
   var tx=parseInt(byId('wifi_tx_dbm').value,10);
   if(tx>=5&&tx<=20)p+='&tx_dbm='+tx;
@@ -3517,7 +3514,9 @@ async function saveWifi(){
     var d=await api('/api/wifi?'+p,{method:'POST',timeout:15000});
     if(!d||!d.ok)throw new Error(t('not_saved'));
     log(t('tag_wifi'),t('wifi_saved_reboot'));
-    reloadAfterReboot(2000,byId('wifi_ap_ip').value.trim());
+    /* Opened through the router and staying a client: the address is kept. */
+    var viaRouter=wifiRole===1&&wifiState&&location.hostname!==wifiState.ap_ip;
+    reloadAfterReboot(2000,viaRouter?null:byId('wifi_ap_ip').value.trim());
   }catch(e){log(t('tag_wifi'),t('err_prefix')+e.message);}
 }
 async function resetWifi(){
@@ -3594,10 +3593,10 @@ async function connectWifiSta(){
     log(t('tag_wifi'),t('wifi_sta_connecting'));
     var p='connect=1&ssid='+encodeURIComponent(ssid);
     if(pw)p+='&password='+encodeURIComponent(pw);
-    p+='&fallback='+(byId('wifi_sta_fallback').checked?1:0);
     var d=await api('/api/wifi/sta?'+p,{method:'POST',timeout:15000});
     if(!d||!d.ok)throw new Error(t('failed'));
     log(t('tag_wifi'),t('wifi_sta_connect_sent'));
+    if(wifiState&&wifiState.sta_connected)setText('wifi_sta_status',t('wifi_sta_switching')+' «'+ssid+'». '+t('wifi_sta_switch_hint'));
     byId('wifi_sta_password').value='';
     byId('wifi_sta_password').type='password';
     if(byId('wifi_sta_password_btn'))byId('wifi_sta_password_btn').textContent=t('pw_show');
@@ -3609,8 +3608,11 @@ async function disconnectWifiSta(){
   try{
     var d=await api('/api/wifi/sta?connect=0',{method:'POST',timeout:15000});
     if(!d||!d.ok)throw new Error(t('failed'));
-    log(t('tag_wifi'),t('wifi_sta_disconnected'));
-    setTimeout(loadWifi,800);
+    var where=t('wifi_sta_join_ap')+' «'+(d.ap_ssid||'')+'» → http://'+(d.ap_ip||'192.168.100.1')+'/';
+    log(t('tag_wifi'),where);
+    /* stays visible when this page loses the decoder; otherwise loadWifi() refreshes it */
+    setText('wifi_sta_status',where);
+    setTimeout(loadWifi,1500);
   }catch(e){log(t('tag_wifi'),t('err_prefix')+e.message);}
 }
 
@@ -3692,6 +3694,7 @@ function onDeviceNameInput(){
 async function saveDeviceName(){
   var name=(byId('device_name').value||'').trim();
   if(!name){log(t('tag_name'),t('name_empty'));return;}
+  if(new TextEncoder().encode(name).length>64){log(t('tag_name'),t('name_long'));return;}
   try{
     var d=await api('/api/device?name='+encodeURIComponent(name),{method:'POST'});
     if(!d||!d.ok)throw new Error(t('failed'));

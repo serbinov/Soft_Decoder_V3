@@ -44,6 +44,18 @@ static bool     g_read_ok;
 static uint8_t  g_cv_table[TEST_CV_MAX];
 static bool     g_cv_table_ok;
 
+static void set_address(uint16_t addr, bool long_addr)
+{
+    s_decoder_addr = addr;
+    s_decoder_long_addr = long_addr;
+}
+
+static void set_consist(uint8_t address, bool reverse_dir)
+{
+    s_consist_addr = address;
+    s_consist_reverse = reverse_dir;
+}
+
 static esp_err_t on_cv_write(uint16_t cv, uint8_t value, bool service_mode)
 {
     g_cv_index = cv;
@@ -53,10 +65,12 @@ static esp_err_t on_cv_write(uint16_t cv, uint8_t value, bool service_mode)
     return g_write_result;
 }
 
+static bool g_speed_broadcast;
 static void on_speed(uint8_t speed, bool forward)
 {
     g_speed = speed;
     g_forward = forward;
+    g_speed_broadcast = dcc_speed_is_broadcast();
     g_speed_calls++;
 }
 
@@ -608,14 +622,63 @@ static void test_dcc_broadcast_reset(void)
     TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
 }
 
+/* A broadcast stop reaches the speed callback but is marked as such: it does
+ * not mean that this locomotive's throttle is at zero. */
+static void test_dcc_broadcast_stop_is_marked(void)
+{
+    const uint8_t all_stop[] = {0x00, 0x60, 0x60};
+    feed_packet(all_stop, sizeof(all_stop), 12);
+    TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
+    TEST_ASSERT_EQUAL_UINT8(0, g_speed);
+    TEST_ASSERT_TRUE(g_speed_broadcast);
+
+    const uint8_t own_stop[] = {0x03, 0x60, 0x63};
+    feed_packet(own_stop, sizeof(own_stop), 12);
+    TEST_ASSERT_EQUAL_INT(2, g_speed_calls);
+    TEST_ASSERT_FALSE(g_speed_broadcast);
+}
+
 static void test_dcc_broadcast_estop(void)
 {
-    const uint8_t packet[] = {0x00, 0x50, 0x50};
-    feed_packet(packet, sizeof(packet), 12);
+    /* Both directions, with and without the "ignore direction" bit. */
+    const uint8_t codes[] = {0x41, 0x51, 0x61, 0x71};
+    for (unsigned i = 0; i < sizeof(codes); ++i) {
+        const uint8_t packet[] = {0x00, codes[i], codes[i]};
+        feed_packet(packet, sizeof(packet), 12);
+        TEST_ASSERT_EQUAL_INT(0, g_reset_calls);
+        TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
+        TEST_ASSERT_EQUAL_INT((int)i + 1, g_emergency_calls);
+    }
+}
 
-    TEST_ASSERT_EQUAL_INT(0, g_reset_calls);
-    TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
-    TEST_ASSERT_EQUAL_INT(1, g_emergency_calls);
+/* Broadcast may stop everybody, never drive: 0x42 would be step 1. */
+static void test_dcc_broadcast_28step_only_stops(void)
+{
+    const uint8_t stop[] = {0x00, 0x70, 0x70};
+    feed_packet(stop, sizeof(stop), 12);
+    TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
+    TEST_ASSERT_EQUAL_UINT16(0, g_speed);
+    const uint8_t run[] = {0x00, 0x42, 0x42};
+    feed_packet(run, sizeof(run), 12);
+    TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
+    TEST_ASSERT_EQUAL_INT(0, g_emergency_calls);
+}
+
+/* In 14-step mode bit 4 of a broadcast stop is not a headlight command. */
+static void test_dcc_14step_broadcast_stop_keeps_f0(void)
+{
+    s_speed_mode_14 = true;
+    const uint8_t own_on[] = {0x03, 0x72, 0x71};
+    feed_packet(own_on, sizeof(own_on), 12);
+    TEST_ASSERT_TRUE(g_fn_state[0]);
+    int calls = g_fn_calls;
+    const uint8_t stop_off[] = {0x00, 0x40, 0x40};
+    feed_packet(stop_off, sizeof(stop_off), 12);
+    TEST_ASSERT_EQUAL_UINT16(0, g_speed);
+    const uint8_t stop_on[] = {0x00, 0x50, 0x50};
+    feed_packet(stop_on, sizeof(stop_on), 12);
+    TEST_ASSERT_EQUAL_INT(calls, g_fn_calls);
+    TEST_ASSERT_TRUE(g_fn_state[0]);
 }
 
 /* Broadcast reset 00 00 00 (ровно 3 байта) сбрасывает; 6-байтовый broadcast
@@ -679,20 +742,28 @@ static void test_dcc_long_address_zero_rejected(void)
     TEST_ASSERT_EQUAL_INT(0, g_fn_calls);
 }
 
-/* 28-step: скорость — 5-битный код (SSSS<<1)|C. Код 1 — e-stop, коды 2..29 —
- * первые 28 ходовых ступеней. */
+/* 28-step, NMRA S-9.2: код (SSSS<<1)|C. 0 и 1 — стоп, 2 и 3 — e-stop,
+ * 4..31 — ступени 1..28. */
 static void test_dcc_28step_code_mapping(void)
 {
-    const uint8_t estop[] = {0x03, 0x50, 0x53}; /* code 1 */
+    const uint8_t stop_i[] = {0x03, 0x70, 0x73}; /* code 1 */
+    feed_packet(stop_i, sizeof(stop_i), 12);
+    TEST_ASSERT_EQUAL_INT(0, g_emergency_calls);
+    TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
+    TEST_ASSERT_EQUAL_UINT16(0, g_speed);
+    g_speed_calls = 0;
+    const uint8_t estop[] = {0x03, 0x61, 0x62}; /* code 2 */
     feed_packet(estop, sizeof(estop), 12);
-    TEST_ASSERT_EQUAL_INT(1, g_emergency_calls);
+    const uint8_t estop_i[] = {0x03, 0x71, 0x72}; /* code 3 */
+    feed_packet(estop_i, sizeof(estop_i), 12);
+    TEST_ASSERT_EQUAL_INT(2, g_emergency_calls);
     TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
 
     g_emergency_calls = 0;
-    /* All 28 running notches: code 2..29. The map is linear 1/28..28/28, so
+    /* All 28 running notches: code 4..31. The map is linear 1/28..28/28, so
      * it matches the sound-editor percentage bands. */
     for (uint8_t step = 1; step <= 28; ++step) {
-        uint8_t code = (uint8_t)(step + 1U);
+        uint8_t code = (uint8_t)(step + 3U);
         uint8_t instr = (uint8_t)(0x60U | ((code >> 1) & 0x0FU) |
                                   ((code & 1U) ? 0x10U : 0U));
         for (uint8_t dir = 0; dir < 2; ++dir) {
@@ -709,10 +780,13 @@ static void test_dcc_28step_code_mapping(void)
         }
     }
 
-    /* Reserved codes 30/31 clamp to the last notch. */
-    const uint8_t clamped[] = {0x03, 0x7F, 0x7C};
-    feed_packet(clamped, sizeof(clamped), 12);
-    TEST_ASSERT_EQUAL_UINT16(126, g_speed);
+    /* Literal vectors from the S-9.2 table. */
+    const uint8_t step1[] = {0x03, 0x62, 0x61};
+    feed_packet(step1, sizeof(step1), 12);
+    TEST_ASSERT_EQUAL_UINT8(dcc_speed_from_28step(1), (uint8_t)g_speed);
+    const uint8_t step27[] = {0x03, 0x6F, 0x6C};
+    feed_packet(step27, sizeof(step27), 12);
+    TEST_ASSERT_EQUAL_UINT8(dcc_speed_from_28step(27), (uint8_t)g_speed);
 }
 
 static void test_dcc_28step_sound_scale(void)
@@ -740,7 +814,7 @@ static void test_dcc_long_address_28step(void)
     feed_packet(packet, sizeof(packet), 12);
 
     TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
-    TEST_ASSERT_EQUAL_UINT16(77, g_speed);
+    TEST_ASSERT_EQUAL_UINT16(68, g_speed); /* step 15 */
     TEST_ASSERT_FALSE(g_forward);
 }
 
@@ -855,7 +929,7 @@ static void test_dcc_reload_config_long_address(void)
     const uint8_t packet[] = {0xE0, 0xFC, 0x49, 0x55};
     feed_packet(packet, sizeof(packet), 12);
     TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
-    TEST_ASSERT_EQUAL_UINT16(77, g_speed);
+    TEST_ASSERT_EQUAL_UINT16(68, g_speed); /* step 15 */
     TEST_ASSERT_FALSE(g_forward);
 
     /* The previous short address is no longer ours. */
@@ -903,7 +977,7 @@ static void test_dcc_reload_config_serialized(void)
 
 static void test_dcc_consist_match_and_reverse(void)
 {
-    dcc_set_consist(2, true);
+    set_consist(2, true);
     const uint8_t rev[] = {0x02, 0x7F, 0x7D};
     feed_packet(rev, sizeof(rev), 12);
     TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
@@ -911,7 +985,7 @@ static void test_dcc_consist_match_and_reverse(void)
 
     /* Non-reverse consist keeps the decoded direction. */
     g_speed_calls = 0;
-    dcc_set_consist(2, false);
+    set_consist(2, false);
     feed_packet(rev, sizeof(rev), 12);
     TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
     TEST_ASSERT_TRUE(g_forward);
@@ -1466,7 +1540,7 @@ static void test_fuzz_random_bits(void)
 
 static void test_address_partitions_and_signal_clock(void)
 {
-    dcc_set_address(865, true);
+    set_address(865, true);
     mock_timer_now_us = 1234;
     const uint8_t accessory[] = {0x83, 0x61, 0x7F, 0x9D};
     feed_packet(accessory, sizeof(accessory), 12);
@@ -1486,8 +1560,8 @@ static void test_stop_emergency_vectors_all_modes(void)
 {
     const uint8_t emergency14[][3] = {{0x03,0x61,0x62}, {0x03,0x71,0x72}};
     const uint8_t stop14[][3] = {{0x03,0x60,0x63}, {0x03,0x70,0x73}};
-    const uint8_t emergency28[][3] = {{0x03,0x50,0x53}, {0x03,0x70,0x73}};
-    const uint8_t stop28[][3] = {{0x03,0x40,0x43}, {0x03,0x60,0x63}};
+    const uint8_t emergency28[][3] = {{0x03,0x41,0x42}, {0x03,0x71,0x72}};
+    const uint8_t stop28[][3] = {{0x03,0x40,0x43}, {0x03,0x70,0x73}};
     for (int mode = 0; mode < 2; mode++) {
         s_speed_mode_14 = mode != 0;
         const uint8_t (*emergency)[3] = (mode != 0) ? emergency14 : emergency28;
@@ -1586,7 +1660,7 @@ static void test_unsupported_xpom_and_service_lengths(void)
 
 static void test_consist_speed_functions_and_cv_routing(void)
 {
-    dcc_set_consist(2, false);
+    set_consist(2, false);
     const uint8_t own[] = {0x03,0x7F,0x7C};
     feed_packet(own, sizeof(own), 12);
     TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
@@ -1610,7 +1684,7 @@ static void test_consist_speed_functions_and_cv_routing(void)
     const uint8_t short_cv[] = {0x02,0xF2,0x10,0xE0};
     feed_packet(short_cv, sizeof(short_cv), 12);
     TEST_ASSERT_EQUAL_INT(1, g_cv_write_calls);
-    dcc_set_address(2, false);
+    set_address(2, false);
     const uint8_t same[] = {0x02,0x7F,0x7D};
     feed_packet(same, sizeof(same), 12);
     TEST_ASSERT_EQUAL_INT(1, g_speed_calls);
@@ -1724,15 +1798,26 @@ static void test_control_gate_blocks_write_until_reenabled(void)
 
 static void test_consist_address_alias_keeps_baseline_functions(void)
 {
-    dcc_set_address(2, false);
-    dcc_set_consist(2, false);
+    set_address(2, false);
+    set_consist(2, false);
     const uint8_t fn[] = {0x02,0x9F,0x9D};
     feed_packet(fn, sizeof(fn), 12);
     TEST_ASSERT_EQUAL_INT(5, g_fn_calls);
-    dcc_set_address(2, true);
+    set_address(2, true);
     const uint8_t long_speed[] = {0xC0,0x02,0x7F,0xBD};
     feed_packet(long_speed, sizeof(long_speed), 12);
     TEST_ASSERT_EQUAL_INT(0, g_speed_calls);
+}
+
+/* With CV19 equal to the own address the CVs, CV19 included, stay writable. */
+static void test_consist_address_alias_keeps_ops_cv_write(void)
+{
+    set_address(2, false);
+    set_consist(2, false);
+    const uint8_t write[] = {0x02,0xEC,0x12,0x00,0xFC}; /* CV19 = 0 */
+    feed_packet(write, sizeof(write), 12);
+    feed_packet(write, sizeof(write), 12);
+    TEST_ASSERT_EQUAL_INT(1, g_cv_write_calls);
 }
 
 /* ---- coverage: remaining dcc.c branches ---- */
@@ -1910,9 +1995,12 @@ RUN_TEST(test_dcc_28step_sound_scale);
     RUN_TEST(test_dcc_short_addr_127_not_service_after_reset);
     RUN_TEST(test_dcc_idle_packet);
     RUN_TEST(test_dcc_broadcast_reset);
+    RUN_TEST(test_dcc_broadcast_stop_is_marked);
     RUN_TEST(test_dcc_broadcast_reset_len3_only);
     RUN_TEST(test_dcc_broadcast_unknown_instruction);
     RUN_TEST(test_dcc_broadcast_estop);
+    RUN_TEST(test_dcc_broadcast_28step_only_stops);
+    RUN_TEST(test_dcc_14step_broadcast_stop_keeps_f0);
     RUN_TEST(test_dcc_broadcast_function_ignored);
     RUN_TEST(test_dcc_broadcast_cv_write_ignored);
     RUN_TEST(test_dcc_long_address_zero_rejected);
@@ -1949,6 +2037,7 @@ RUN_TEST(test_dcc_28step_sound_scale);
     RUN_TEST(test_init_start_queue_failure);
     RUN_TEST(test_control_gate_blocks_write_until_reenabled);
     RUN_TEST(test_consist_address_alias_keeps_baseline_functions);
+    RUN_TEST(test_consist_address_alias_keeps_ops_cv_write);
     RUN_TEST(test_read_cv_null_guards);
     RUN_TEST(test_emit_function_extended_bypasses_consist_mask);
     RUN_TEST(test_dcc_task_startup_error_reports_and_aborts);

@@ -183,6 +183,7 @@ static bool s_test_active;
 static uint16_t s_test_duty;
 static bool s_test_forward;
 static int64_t s_test_deadline_us;
+static uint8_t s_test_reverse_hold;   /* coast ticks left before a new direction */
 static uint32_t s_kick_duty;
 static uint8_t s_kick_left;
 static uint32_t s_last_duty;
@@ -264,6 +265,10 @@ static settings_bemf_duty_t s_bemf_duty_stored;
 static bool s_bemf_duty_stored_valid;
 static uint16_t s_bemf_duty_table[127];
 static bool s_bemf_duty_valid;
+/* BEMF target of this tick relative to the calibrated one for the notch: CV5 and
+ * CV66/95 move the operating point, and the PID must follow it there instead of
+ * correcting the trim away. */
+static float s_bemf_target_scale = 1.0f;
 static settings_bemf_duty_t s_cal_duty_last;
 static bool s_cal_duty_last_valid;
 
@@ -332,45 +337,80 @@ static void load_pid(void)
     s_pid_kd = ((float)kd / 255.0f) * 0.50f;
 }
 
-static uint32_t curve_duty(uint8_t speed)
+/* CV54..56 act on the next tick, like the other motor CVs. The integral is
+ * rescaled so that a new Ki does not make a running motor jump. */
+static void refresh_pid(void)
+{
+    float old_ki = s_pid_ki;
+    load_pid();
+    if (s_pid_ki != old_ki) {
+        s_pid_integral = (s_pid_ki > 0.0f)
+                             ? clampf(s_pid_integral * old_ki / s_pid_ki,
+                                      -BEMF_INTEGRAL_LIMIT, BEMF_INTEGRAL_LIMIT)
+                             : 0.0f;
+    }
+}
+
+/* CV23/CV24 (S-9.2.2): bit 7 is the sign of the consist correction. */
+static uint8_t consist_rate(uint8_t base, uint8_t adjust)
+{
+    int32_t delta = (int32_t)(adjust & 0x7FU);
+    int32_t rate = (int32_t)base + ((adjust & 0x80U) != 0U ? -delta : delta);
+    if (rate < 0) rate = 0;
+    if (rate > 255) rate = 255;
+    return (uint8_t)rate;
+}
+
+static uint32_t curve_duty_vhigh(uint8_t speed, uint8_t cv5)
 {
     if (speed == 0U) return 0U;
 
-    uint8_t cv2 = 0, cv5 = 0, cv6 = 0, cv29 = 0;
+    uint8_t cv2 = 0, cv6 = 0, cv29 = 0;
     (void)motor_cv_read(2, &cv2);
-    (void)motor_cv_read(5, &cv5);
     (void)motor_cv_read(6, &cv6);
     (void)motor_cv_read(29, &cv29);
 
     if ((cv29 & 0x10U) != 0U) {
-        uint32_t pos = (uint32_t)speed * 28U;
-        uint8_t i = (uint8_t)(pos / 128U);
-        uint8_t f = (uint8_t)(pos % 128U);
-        if (i >= 27U) {
+        /* CV67 is step 1 and CV94 step 28. The DCC parser puts step s at notch
+         * s * 126 / 28; notches in between are interpolated. */
+        uint8_t step = (uint8_t)(((uint32_t)speed * 2U + 1U) / 9U);
+        if (step < 1U) step = 1U;
+        if (step >= 28U) {
             uint8_t cv94 = 0;
             (void)motor_cv_read(94, &cv94);
             return (uint32_t)cv94 * 4U;
         }
+        uint32_t from = (uint32_t)step * 126U / 28U;
+        uint32_t to = ((uint32_t)step + 1U) * 126U / 28U;
+        uint32_t f = speed > from ? (uint32_t)speed - from : 0U;
         uint8_t a = 0, b = 0;
-        (void)motor_cv_read(67 + i, &a);
-        (void)motor_cv_read(68 + i, &b);
+        (void)motor_cv_read(66U + step, &a);
+        (void)motor_cv_read(67U + step, &b);
         uint32_t lo = (uint32_t)a * 4U;
         uint32_t hi = (uint32_t)b * 4U;
         if (hi < lo) hi = lo;
-        uint32_t d = lo + (hi - lo) * f / 128U;
+        uint32_t d = lo + (hi - lo) * f / (to - from);
         return d > LEDC_MAX ? LEDC_MAX : d;
     }
 
     uint32_t vs = (uint32_t)cv2 * 4U;
     uint32_t vm = (uint32_t)cv6 * 4U;
     uint32_t vh = (uint32_t)cv5 * 4U;
-    if (vh == 0U) vh = LEDC_MAX;
-    if (vm == 0U) vm = (vs + vh) / 2U;
+    /* S-9.2.2: 0 and 1 both mean "not used". */
+    if (cv5 <= 1U) vh = LEDC_MAX;
+    if (cv6 <= 1U) vm = (vs + vh) / 2U;
     if (vm < vs) vm = vs;
     if (vh < vm) vh = vm;
     if (speed >= 126U) return vh;
     if (speed <= 63U) return vs + (vm - vs) * (speed - 1U) / 62U;
     return vm + (vh - vm) * (speed - 63U) / 63U;
+}
+
+static uint32_t curve_duty(uint8_t speed)
+{
+    uint8_t cv5 = 0;
+    (void)motor_cv_read(5, &cv5);
+    return curve_duty_vhigh(speed, cv5);
 }
 
 static uint32_t speed_duty(uint8_t speed)
@@ -430,6 +470,7 @@ static void bemf_reset_tracking(void)
     s_last_integral = 0.0f;
     s_last_corr = 0.0f;
     s_last_target = 0.0f;
+    s_bemf_target_scale = 1.0f;
 }
 
 /* ---- applied-duty telemetry ------------------------------------------ */
@@ -454,6 +495,7 @@ static void IRAM_ATTR test_mode_clear_locked(void)
     s_test_active = false;
     s_test_duty = 0U;
     s_test_deadline_us = 0;
+    s_test_reverse_hold = 0U;
 }
 
 /* Record one motor tick: 'duty' is the raw PWM written for the driven part of
@@ -495,9 +537,11 @@ static void duty_telemetry_record_locked(uint32_t duty, uint32_t coast_us)
 
 static void control_reset(void)
 {
+    /* s_applied_forward keeps the last driven direction: the rotor may still
+     * be turning, so the opposite direction has to wait for the dead time. */
     s_applied_speed = 0;
-    s_applied_forward = true;
     s_ramp_acc = 0;
+    s_reverse_hold = 0;
     s_was_stopped = true;
     s_kick_left = 0;
     s_kick_duty = 0;
@@ -943,7 +987,7 @@ static uint32_t bemf_regulate(uint32_t base, uint8_t applied, uint32_t rail, boo
     portEXIT_CRITICAL(&s_output_mux);
     if (frac <= 0.0f) return base;
 
-    float target = frac * (float)rail;
+    float target = frac * s_bemf_target_scale * (float)rail;
     float error = target - s_bemf_filtered;
     /* At low duty the BEMF reading is flyback/commutation dominated and its
      * noise is comparable to the target error. The slow 0.05 IIR also needs
@@ -1021,6 +1065,90 @@ static uint32_t bemf_regulate(uint32_t base, uint8_t applied, uint32_t rail, boo
     return (uint32_t)duty;
 }
 
+/* Position (1..126) in the calibrated duty table that yields `duty`. */
+static float duty_table_pos(float duty)
+{
+    if (duty <= (float)s_bemf_duty_table[1]) return 1.0f;
+    for (uint8_t i = 2U; i <= 126U; ++i) {
+        float hi = (float)s_bemf_duty_table[i];
+        if (duty <= hi) {
+            float lo = (float)s_bemf_duty_table[i - 1U];
+            return (float)(i - 1U) + (duty - lo) / (hi - lo); /* lo < duty <= hi */
+        }
+    }
+    return 126.0f;
+}
+
+static float notch_lerp(const uint16_t table[127], float pos)
+{
+    uint8_t i = (uint8_t)pos;
+    if (i >= 126U) return (float)table[126];
+    return (float)table[i] + ((float)table[i + 1U] - (float)table[i]) * (pos - (float)i);
+}
+
+/* Operating point from the calibrated tables. The sweep always covers the full
+ * range, so Vmax (CV5 or CV94) and the direction trim (CV66/95, 128 = 100 %)
+ * are applied here. Vmax rescales the throttle: notch 126 lands on the limit and
+ * the notches below keep distinct speeds. A 28-point table asks for a duty per
+ * notch itself (table_duty >= 0) and is used as is. Caller holds s_output_mux. */
+static uint32_t calibrated_duty_locked(uint8_t applied, uint32_t vmax, uint8_t trim,
+                                       int32_t table_duty)
+{
+    s_bemf_target_scale = 1.0f;
+    float top = (float)s_bemf_duty_table[126];
+    bool limited = vmax > 0U && (float)vmax < top;
+    bool from_table = table_duty >= 0;
+    if (!from_table && !limited && trim == 128U) return s_bemf_duty_table[applied];
+
+    float pos = (float)applied;
+    if (limited && !from_table) {
+        pos = 1.0f + (float)(applied - 1U) * (duty_table_pos((float)vmax) - 1.0f) / 125.0f;
+    }
+    float duty = from_table ? fminf((float)table_duty, top)
+                            : notch_lerp(s_bemf_duty_table, pos);
+    if (limited && duty > (float)vmax) duty = (float)vmax;
+    duty = clampf(duty * (float)trim / 128.0f, 0.0f, (float)LEDC_MAX);
+
+    /* The BEMF the sweep measured at that duty; proportional outside it. */
+    float frac;
+    if (duty < (float)s_bemf_duty_table[1]) {
+        frac = (float)s_cal_frac_table[1] * duty / (float)s_bemf_duty_table[1];
+    } else if (duty > top) {
+        float full = (float)s_cal_frac_table[126];
+        frac = clampf(full * duty / top, full, fmaxf(full, BEMF_CEILING * 1024.0f));
+    } else {
+        frac = notch_lerp(s_cal_frac_table, duty_table_pos(duty));
+    }
+    if (s_cal_frac_table[applied] > 0U) {
+        s_bemf_target_scale = frac / (float)s_cal_frac_table[applied];
+    }
+    return (uint32_t)(duty + 0.5f);
+}
+
+/* Without a duty table the BEMF curve (built-in or an older calibration)
+ * describes the full-speed throttle. Return how far Vmax and the direction trim
+ * move this notch from it; BEMF is taken as proportional to duty. */
+static float curve_target_scale(uint8_t applied, uint8_t trim)
+{
+    float scale = (float)trim / 128.0f;
+    uint8_t cv29 = 0;
+    (void)motor_cv_read(29, &cv29);
+    if ((cv29 & 0x10U) != 0U) {
+        uint8_t cv94 = 0;
+        (void)motor_cv_read(94, &cv94);
+        if (cv94 != 0U) scale *= (float)cv94 / 255.0f;
+    } else {
+        uint32_t full = curve_duty_vhigh(applied, 255U);
+        if (full > 0U) scale *= (float)curve_duty(applied) / (float)full;
+    }
+    if (scale > 1.0f && s_cal_frac_table[applied] > 0U) {
+        /* Never ask for more than the bridge can measure. */
+        float room = BEMF_CEILING * 1024.0f / (float)s_cal_frac_table[applied];
+        scale = fminf(scale, fmaxf(room, 1.0f));
+    }
+    return scale;
+}
+
 static void motor_tick(void)
 {
     motor_bemf_cal_watchdog();
@@ -1039,6 +1167,7 @@ static void motor_tick(void)
     uint8_t target = s_target_speed;
     bool target_forward = s_target_forward;
     bool calibration = s_cal_active;
+    bool checking = s_bemf_check_active;
     bool enabled = s_bemf_enabled;
     bool reset = s_stop_requested;
     bool reset_bemf = s_bemf_reset_requested;
@@ -1069,6 +1198,12 @@ static void motor_tick(void)
         } else {
             duty = s_test_duty;
             tforward = s_test_forward;
+            if (s_test_reverse_hold > 0U) {
+                --s_test_reverse_hold;
+                duty = 0U;
+            } else {
+                s_applied_forward = tforward;
+            }
         }
         portEXIT_CRITICAL(&s_output_mux);
 
@@ -1176,10 +1311,8 @@ static void motor_tick(void)
         uint8_t cv23 = 0, cv24 = 0;
         (void)motor_cv_read(23, &cv23);
         (void)motor_cv_read(24, &cv24);
-        uint16_t accel = (uint16_t)cv3 + cv23;
-        uint16_t decel = (uint16_t)cv4 + cv24;
-        cv3 = (uint8_t)(accel > 255U ? 255U : accel);
-        cv4 = (uint8_t)(decel > 255U ? 255U : decel);
+        cv3 = consist_rate(cv3, cv23);
+        cv4 = consist_rate(cv4, cv24);
     }
 
     uint8_t applied = s_applied_speed;
@@ -1212,7 +1345,6 @@ static void motor_tick(void)
             s_reverse_hold = MOTOR_REVERSE_DEAD_TICKS;
         } else if (--s_reverse_hold == 0U) {
             s_applied_forward = target_forward;
-            s_was_stopped = false;   /* no kickstart on a reversal */
             s_kick_left = 0;
             s_kick_duty = 0;
         }
@@ -1254,17 +1386,23 @@ static void motor_tick(void)
     }
 
     uint32_t duty_base = speed_duty(applied);
+    uint8_t table_mode = 0;
+    (void)motor_cv_read(29, &table_mode);
+    int32_t table_duty = (table_mode & 0x10U) != 0U ? (int32_t)duty_base : -1;
     uint8_t trim = 128;
     if (motor_cv_read(s_applied_forward ? 66U : 95U, &trim) == ESP_OK && trim != 128U) {
         duty_base = (duty_base * (uint32_t)trim + 64U) / 128U;
         if (duty_base > LEDC_MAX) duty_base = LEDC_MAX;
     }
     /* Calibrated feed-forward: the duty the sweep actually used for this
-     * notch. The PID then holds the same BEMF instead of correcting the
-     * speed-curve duty after the warmup. */
+     * notch, within Vmax and with the direction trim. The PID then holds the
+     * same BEMF instead of correcting the speed-curve duty after the warmup. */
+    uint32_t vmax = speed_duty(126U);
+    float curve_scale = applied > 0U ? curve_target_scale(applied, trim) : 1.0f;
     portENTER_CRITICAL(&s_output_mux);
+    s_bemf_target_scale = curve_scale;
     if (applied > 0U && s_bemf_duty_valid) {
-        duty_base = s_bemf_duty_table[applied];
+        duty_base = calibrated_duty_locked(applied, vmax, trim, table_duty);
     }
     portEXIT_CRITICAL(&s_output_mux);
     bool trim_zero = applied > 0U && duty_base == 0U;
@@ -1275,7 +1413,14 @@ static void motor_tick(void)
         s_kick_left = 0;
         s_kick_duty = 0;
     } else if (applied == 0U) {
-        s_was_stopped = true;
+        /* No kickstart on a reversal: passing through zero is not a stop. Only
+         * a commanded rest re-arms the kick; the dead time and a slow CV3 ramp
+         * leave the state as it was. */
+        if (reversing) {
+            s_was_stopped = false;
+        } else if (!reverse_hold && target == 0U) {
+            s_was_stopped = true;
+        }
         s_kick_left = 0;
         s_kick_duty = 0;
     } else if (s_was_stopped) {
@@ -1294,7 +1439,7 @@ static void motor_tick(void)
             } else {
                 uint8_t cv5 = 0;
                 (void)motor_cv_read(5, &cv5);
-                base = (cv5 != 0U) ? (uint32_t)cv5 * 4U : LEDC_MAX;
+                base = (cv5 > 1U) ? (uint32_t)cv5 * 4U : LEDC_MAX;
             }
             s_kick_duty = (base * cv65 / 255U > LEDC_MAX) ? LEDC_MAX : base * cv65 / 255U;
             s_kick_left = KICK_TICKS;
@@ -1323,7 +1468,9 @@ static void motor_tick(void)
      * keep the sensor values live for the UI at a slow cadence. The coast is
      * short and infrequent, so the open-loop drive barely notices. */
     bool diag_due = false;
-    if (!control_sense && !calibration && s_bemf_adc_ready) {
+    /* motor_bemf_check() samples and drives on its own; a window opened here
+     * would coast its test drive and overwrite its readings. */
+    if (!control_sense && !calibration && !checking && s_bemf_adc_ready) {
         uint8_t diag_div = applied > 0U ? 20U : 50U;
         if (++s_bemf_diag_div >= diag_div) {
             s_bemf_diag_div = 0;
@@ -1331,7 +1478,7 @@ static void motor_tick(void)
         }
     }
     uint32_t coast_us = 0U;
-    if (!calibration && s_bemf_adc_ready && ((control_sense && sample_due) || diag_due)) {
+    if (!calibration && !checking && s_bemf_adc_ready && ((control_sense && sample_due) || diag_due)) {
         if (bemf_sample_window()) {
             bemf_update();
         } else {
@@ -1344,6 +1491,7 @@ static void motor_tick(void)
     uint32_t rail = rail_snapshot();
     bool closed = false;
     if (!calibration && !trim_zero && applied > 0U) {
+        refresh_pid();
         duty_final = bemf_regulate(duty_base, applied, rail, &closed);
         if (kicking && duty_final < s_kick_duty) duty_final = s_kick_duty;
     }
@@ -1607,11 +1755,6 @@ esp_err_t motor_set_speed(uint8_t speed128, bool forward)
     return ESP_OK;
 }
 
-void motor_stop(void)
-{
-    (void)motor_set_speed(0, true);
-}
-
 void IRAM_ATTR motor_emergency_stop(void)
 {
     portENTER_CRITICAL(&s_output_mux);
@@ -1637,7 +1780,7 @@ esp_err_t motor_set_inhibited(bool inhibited)
 esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited)
 {
     if (reason != MOTOR_INHIBIT_CONTROL && reason != MOTOR_INHIBIT_SAFETY &&
-        reason != MOTOR_INHIBIT_DCC_TIMEOUT) {
+        reason != MOTOR_INHIBIT_DCC_TIMEOUT && reason != MOTOR_INHIBIT_ESTOP) {
         return ESP_ERR_INVALID_ARG;
     }
     portENTER_CRITICAL(&s_output_mux);
@@ -1662,6 +1805,14 @@ esp_err_t motor_set_inhibit_reason(motor_inhibit_reason_t reason, bool inhibited
     }
     portEXIT_CRITICAL(&s_output_mux);
     return ESP_OK;
+}
+
+bool motor_estop_latched(void)
+{
+    portENTER_CRITICAL(&s_output_mux);
+    bool latched = (s_inhibit_reasons & (uint32_t)MOTOR_INHIBIT_ESTOP) != 0U;
+    portEXIT_CRITICAL(&s_output_mux);
+    return latched;
 }
 
 bool motor_is_inhibited(void)
@@ -1734,6 +1885,10 @@ esp_err_t motor_test_duty(uint16_t duty, bool forward, uint32_t duration_ms)
         drive_telemetry_reset_locked();
     } else {
         ++s_output_generation;
+        /* Same dead time as a normal reversal: never plug a spinning motor. */
+        if ((s_test_active ? s_test_forward : s_applied_forward) != forward) {
+            s_test_reverse_hold = MOTOR_REVERSE_DEAD_TICKS;
+        }
         s_test_active = true;
         s_test_duty = duty;
         s_test_forward = forward;
@@ -1889,14 +2044,30 @@ static uint32_t cal_pct_duty(uint32_t pct)
     return (LEDC_MAX * pct + 50U) / 100U;
 }
 
-/* Map a raw duty back to the speed notch whose CV curve uses it (for the
- * profile's "ceiling" display only). */
+/* The throttle a calibration is laid out on. It always spans the full range, so
+ * the stored curve does not depend on CV5, CV6 or the 28-point table: those are
+ * applied when driving. */
+static uint32_t cal_reference_duty(uint8_t speed)
+{
+    if (speed == 0U) return 0U;
+    uint8_t cv2 = 0;
+    (void)motor_cv_read(2, &cv2);
+    uint32_t lo = (uint32_t)cv2 * 4U;
+    uint32_t hi = 255U * 4U;
+    uint32_t mid = 128U * 4U;
+    if (mid <= lo) mid = (lo + hi) / 2U;
+    uint32_t duty = speed <= 63U ? lo + (mid - lo) * (speed - 1U) / 62U
+                                 : mid + (hi - mid) * (speed - 63U) / 63U;
+    return speed <= 5U && duty < MOTOR_CREEP_MIN_DUTY ? MOTOR_CREEP_MIN_DUTY : duty;
+}
+
+/* Map a raw duty back to the notch of the calibration throttle that uses it. */
 static uint8_t cal_speed_for_duty(uint32_t duty)
 {
     uint8_t lo = 1U, hi = 126U;
     while (lo < hi) {
         uint8_t mid = (uint8_t)((lo + hi + 1U) / 2U);
-        if (speed_duty(mid) <= duty) {
+        if (cal_reference_duty(mid) <= duty) {
             lo = mid;
         } else {
             hi = (uint8_t)(mid - 1U);
@@ -2282,7 +2453,7 @@ static void cal_profile_recommend(motor_bemf_profile_t *p, const settings_bemf_c
     uint32_t prev_duty = 0;
     bool have_prev = false;
     for (uint8_t i = 0; i < cal->count; ++i) {
-        uint32_t duty = speed_duty(cal->speed[i]);
+        uint32_t duty = cal_reference_duty(cal->speed[i]);
         if (have_prev && duty > prev_duty && cal->frac[i] >= cal->frac[i - 1U]) {
             int32_t dbemf = ((int32_t)cal->frac[i] - (int32_t)cal->frac[i - 1U]) *
                             (int32_t)(rail ? rail : 1000U) / 1024;
@@ -2371,6 +2542,7 @@ static void cal_finish(uint32_t generation, settings_bemf_cal_t *cal, bool compl
                                                           &generation)) != ESP_OK) {
             reason = MOTOR_BEMF_CAL_ERR_STORAGE;
         } else {
+            bool save_window = false;
             portENTER_CRITICAL(&s_output_mux);
             s_cal_count = cal->count;
             for (uint8_t i = 0; i < cal->count; ++i) {
@@ -2381,13 +2553,15 @@ static void cal_finish(uint32_t generation, settings_bemf_cal_t *cal, bool compl
             if (prof.optimal_us >= SETTINGS_BEMF_WINDOW_MIN_US &&
                 prof.optimal_us <= SETTINGS_BEMF_WINDOW_MAX_US) {
                 s_bemf_settle_us = prof.optimal_us;
-                if (settings_bemf_window_save != NULL) {
-                    (void)settings_bemf_window_save(prof.optimal_us);
-                }
+                save_window = true;
             }
             s_cal_valid = true;
             succeeded = true;
             portEXIT_CRITICAL(&s_output_mux);
+            /* NVS takes a mutex and writes flash: never under a spinlock. */
+            if (save_window && settings_bemf_window_save != NULL) {
+                (void)settings_bemf_window_save(prof.optimal_us);
+            }
         }
     }
     if (!succeeded) {
@@ -2846,6 +3020,7 @@ static bool bemf_check_drive(uint32_t generation, uint32_t duty, bool forward)
         !s_cal_active && !s_stop_requested) {
         pwm_write_locked(duty, forward);
         s_last_duty = duty;
+        s_applied_forward = forward; /* the next drive waits before a reversal */
         ok = true;
     }
     portEXIT_CRITICAL(&s_output_mux);
@@ -2946,6 +3121,7 @@ esp_err_t motor_bemf_check(motor_bemf_check_t *out, bool spin)
         int32_t rev_diff = 0;
         for (uint8_t phase = 0; phase < 2U && ok; ++phase) {
             bool forward = phase == 0U;
+            if (!forward) vTaskDelay(pdMS_TO_TICKS(MOTOR_REVERSE_DEAD_TICKS * MOTOR_TICK_MS));
             for (uint32_t elapsed = 0; elapsed < 200U; elapsed += 20U) {
                 if (!bemf_check_drive(generation, duty, forward)) {
                     out->reason = MOTOR_BEMF_CHECK_ERR_STOPPED;

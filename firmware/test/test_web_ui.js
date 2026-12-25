@@ -199,6 +199,18 @@ test('Wi-Fi save requests an open network when the password field is empty', t =
   assert.match(context.wifiQuery(), /role=0/);
 });
 
+test('Wi-Fi disconnect names the access point to join and keeps no fallback option', async t => {
+  const { context, element, requests } = fixture(t);
+  assert.doesNotMatch(html, /wifi_sta_fallback/);
+  context.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return response({ ok: true, sta_enabled: 0, ap_ssid: 'Decoder', ap_ip: '10.0.0.1' });
+  };
+  await context.disconnectWifiSta();
+  assert.equal(requests[0].url, '/api/wifi/sta?connect=0');
+  assert.match(element('wifi_sta_status').textContent, /«Decoder» → http:\/\/10\.0\.0\.1\//);
+});
+
 test('destructive action waits for confirmation and cancellation sends nothing', async t => {
   const { context, requests } = fixture(t);
   const reset = context.cvFactoryReset();
@@ -367,6 +379,21 @@ test('saving and terminal cleanup reservations keep polling and disable start/re
     assert.equal(element('bemf_bar').style.display, 'none');
     if (result !== 'saving') assert.match(element('bemf_status').textContent, /очистки/);
   }
+});
+
+test('emergency stop notice follows the latch and names the active throttle', t => {
+  const { context, element } = fixture(t);
+  const diag = estop => ({ ok: true, modeName: estop ? 'inhibited' : 'idle', estop });
+  context.state.control_source = 'rails';
+  context.renderMotorDiag(diag(true));
+  assert.equal(element('estop_note').style.display, '');
+  assert.equal(element('estop_note').textContent, context.t('estop_rails'));
+  context.state.control_source = 'web';
+  context.renderMotorDiag(diag(true));
+  assert.equal(element('estop_note').textContent, context.t('estop_web'));
+  context.renderMotorDiag(diag(false));
+  assert.equal(element('estop_note').style.display, 'none');
+  assert.equal(element('estop_note').textContent, '');
 });
 
 test('BEMF cancel in rails mode is immediate bodyless POST and never motor STOP', async t => {
@@ -652,6 +679,13 @@ test('parseAspPack validates a pack and reports sound and scheme statistics', t 
   assert.equal(info.scheme.effects, 1);
 });
 
+test('parseAspPack names a sound whose name is too long for the decoder', t => {
+  const { context } = fixture(t);
+  const entry = name => [{ name, vol: 80, ch: 1, bits: 16, rate: 22050, data: Buffer.from([1, 0, 2, 0]) }];
+  assert.throws(() => context.parseAspPack(buildAsp(entry('n'.repeat(60)))), /59.*n{60}/);
+  assert.equal(context.parseAspPack(buildAsp(entry('n'.repeat(59)))).audio.length, 1);
+});
+
 test('parseAspPack rejects non-ASP data and broken payload bounds', t => {
   const { context } = fixture(t);
   assert.throws(() => context.parseAspPack(new Uint8Array(32)), /заголовок/);
@@ -888,6 +922,117 @@ test('changed AP address is probed without CORS before navigating', async t => {
   assert.equal(requests.length, 1);
   assert.equal(requests[0].options.mode, 'no-cors');
   assert.equal(context.location.href, 'http://192.168.101.1/');
+});
+
+test('emergency stop during a motor command keeps live speed updates', async t => {
+  const { context } = fixture(t);
+  context._dccLog = () => {};
+  let release;
+  context.fetch = async (url) => {
+    if (String(url).startsWith('/api/motor?')) await new Promise(r => { release = r; });
+    return response({ ok: true, speed: 40, forward: true, entries: [], states: [] });
+  };
+  const command = context.queueMotorCommand(60, true);
+  await wait(0);
+  await context.emergencyStop();
+  release(); await command; await wait(0);
+  assert.equal(context.motorPending, 0);
+  await context.refreshStatus();
+  assert.equal(context.state.motor.speed, 40);
+});
+
+test('Wi-Fi save returns to the router address only when the page was opened there', async t => {
+  const { context, element } = fixture(t);
+  context.fetch = async () => response({ ok: true });
+  element('wifi_ap_ip').value = '192.168.100.1';
+  element('wifi_ap_password').value = '';
+  let host;
+  context.reloadAfterReboot = (delay, h) => { host = h; };
+  context.wifiState = { ap_ip: '192.168.100.1' };
+  context.wifiRole = 1;
+  context.location.hostname = '192.168.1.50';
+  await context.saveWifi();
+  assert.equal(host, null);
+  context.wifiRole = 0; // leaving the router: only the access point remains
+  await context.saveWifi();
+  assert.equal(host, '192.168.100.1');
+  context.wifiRole = 1;
+  context.location.hostname = '192.168.100.1';
+  await context.saveWifi();
+  assert.equal(host, '192.168.100.1');
+});
+
+test('over-long device name is reported and never sent', async t => {
+  const { context, element, requests } = fixture(t);
+  const lines = [];
+  context.log = (tag, text) => lines.push(text);
+  element('device_name').value = '\u6f22'.repeat(22); // 66 bytes
+  await context.saveDeviceName();
+  assert.equal(requests.length, 0);
+  assert.deepEqual(lines, [context.t('name_long')]);
+  element('device_name').value = 'Ж'.repeat(32); // 64 bytes
+  await context.saveDeviceName();
+  assert.equal(requests.length, 1);
+});
+
+test('journal restarts after the decoder reboots', async t => {
+  const { context } = fixture(t);
+  const lines = [];
+  context.log = (tag, text) => lines.push(text);
+  let boot = 7, events = ['a', 'b', 'c'];
+  context.fetch = async url => {
+    if (!String(url).startsWith('/api/log')) return response({ ok: true, states: [] });
+    const since = Number(new URL(url, 'http://x').searchParams.get('since'));
+    const entries = events.map((text, i) => ({ s: i + 1, tag: 'T', text })).filter(e => e.s > since);
+    return response({ ok: true, entries, boot, seq: entries.length ? events.length : since });
+  };
+  await context.refreshStatus();
+  await context.refreshStatus();
+  boot = 8; events = ['d'];
+  await context.refreshStatus();
+  await context.refreshStatus();
+  await context.refreshStatus();
+  assert.deepEqual(lines, ['a', 'b', 'c', 'd']);
+});
+
+test('writing CV8 or CV1 reloads the CV table', async t => {
+  const { context, element } = fixture(t);
+  context.confirmDialog = async () => true;
+  let reloads = 0;
+  context.loadCvValues = async () => { reloads++; };
+  for (const [cv, expected] of [[3, 0], [8, 1], [1, 2]]) {
+    element('cv_value_' + cv).value = '8';
+    await context.writeCv(cv);
+    assert.equal(reloads, expected, `after CV${cv}`);
+  }
+});
+
+test('motor diagnostics resume after the tab was hidden', async t => {
+  const { context, events } = fixture(t);
+  context.startStatusPoll = context.startHeartbeat = context.refreshStatus = () => {};
+  let polls = 0;
+  context.pollMotorDiag = async () => { polls++; };
+  context.startMotorDiagPoll();
+  context.document.hidden = true; events.visibilitychange();
+  await wait(600);
+  assert.equal(context.motorDiagTimer, null);
+  polls = 0;
+  context.document.hidden = false; events.visibilitychange();
+  await wait(600);
+  assert.equal(polls, 1);
+  context.stopMotorDiagPoll();
+  context.document.hidden = true; events.visibilitychange();
+  context.document.hidden = false; events.visibilitychange();
+  assert.equal(context.motorDiagTimer, null, 'stays off on another page');
+});
+
+test('every literal text key exists in both languages', t => {
+  const { context } = fixture(t);
+  const keys = new Set([...html.matchAll(/\bt\('([a-z0-9_]+)'\)/g)].map(m => m[1]));
+  assert.ok(keys.size > 100);
+  for (const lang of ['ru', 'en']) {
+    assert.deepEqual([...keys].filter(k => context.I18N[lang][k] == null), [], lang);
+  }
 });
 
 test('CV filtering hides legacy CVs and collapses speed table CV67..94 until toggled or searched', t => {

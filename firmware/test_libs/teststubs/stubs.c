@@ -279,6 +279,13 @@ BaseType_t xTaskCreate(void (*task)(void *), const char *name, uint32_t stack,
 
 int mock_task_wdt_add_err;
 int mock_task_wdt_reset_calls;
+int mock_task_wdt_subscribed;
+
+esp_err_t esp_task_wdt_status(TaskHandle_t task)
+{
+    (void)task;
+    return mock_task_wdt_subscribed ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
 
 esp_err_t esp_task_wdt_add(TaskHandle_t task)
 {
@@ -745,6 +752,7 @@ static int s_nvs_entries;
 
 int mock_nvs_set_err = 0;
 int mock_nvs_commit_err = 0;
+void (*mock_nvs_commit_hook)(void); /* runs once, inside the next commit */
 int mock_nvs_set_calls = 0;
 int mock_nvs_commit_calls = 0;
 
@@ -961,6 +969,9 @@ esp_err_t nvs_commit(nvs_handle_t h)
 {
     (void)h;
     ++mock_nvs_commit_calls;
+    void (*hook)(void) = mock_nvs_commit_hook;
+    mock_nvs_commit_hook = NULL;
+    if (hook != NULL) hook();
     return (esp_err_t)mock_nvs_commit_err;
 }
 

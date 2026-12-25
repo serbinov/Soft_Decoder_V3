@@ -258,9 +258,18 @@ esp_err_t test_query_key_value(const char *query, const char *key, char *val,
  * and add a controllable wrapper rather than duplicating the store mocks. */
 static bool test_list_default_project;
 static uint32_t test_list_default_revision;
+static bool test_list_overflow;
 
 esp_err_t sg_store_list(sg_store_descriptor_t *out, size_t capacity, size_t *count)
 {
+    if (test_list_overflow) {
+        for (size_t i = 0; i < capacity; ++i) {
+            snprintf(out[i].id, sizeof(out[i].id), "p%u", (unsigned)i);
+            out[i].revision = 1;
+        }
+        *count = capacity;
+        return ESP_ERR_INVALID_SIZE;
+    }
     esp_err_t err = sg_store_list_stub(out, capacity, count);
     if (err != ESP_OK || !test_list_default_project) return err;
     if (*count >= capacity || *count >= SG_STORE_MAX_PROJECTS) return ESP_ERR_INVALID_SIZE;
@@ -382,9 +391,14 @@ esp_err_t test_netif_dns(esp_netif_t *netif, esp_netif_dns_type_t type, esp_neti
 {
     return test_dns_err != ESP_OK ? test_dns_err : esp_netif_set_dns_info(netif, type, dns);
 }
+static bool test_manifest_rewrite;
 esp_err_t test_metadata_sync(void)
 {
     ++test_manifest_calls;
+    if (test_manifest_rewrite) {
+        FILE *f = fopen("web_tmp/audio/tracks.txt", "wb");
+        if (f != NULL) { fputs("NEW", f); fclose(f); }
+    }
     return test_manifest_err;
 }
 static unsigned test_manifest_load_calls;
@@ -508,6 +522,7 @@ static void clear_files(void)
 
 void setUp(void)
 {
+    s_pack_reboot_required = false;
     mock_web_reset();
     test_list_default_project = false;
     test_list_default_revision = 0;
@@ -571,7 +586,7 @@ void setUp(void)
     s_wifi_started = false;
     s_sta_enabled = false;
     s_client_role = false;
-    s_sta_fallback = false;
+    s_sta_associated = false;
     s_ap_active = false;
     s_ap_fallback = false;
     s_sta_connected = false;
@@ -582,7 +597,7 @@ void setUp(void)
     s_sta_netif = NULL;
     s_ap_netif = NULL;
     s_ap_ip_cfg[0] = '\0';
-    s_client_start_us = 0;
+    s_sta_lost_us = 0;
     memset(&s_ap_cfg, 0, sizeof(s_ap_cfg));
     test_ip_err = test_dhcp_stop_err = test_dhcp_start_err = test_dns_err = ESP_OK;
     test_manifest_err = ESP_OK;
@@ -688,6 +703,51 @@ static void test_emergency_post_cuts_all_and_clears_functions(void)
     mock_sem_take_fail = 0;
     s_fn[1] = false;
     s_actuation_ready = true;
+    (void)motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, false);
+}
+
+/* The stop is held until the page itself sends speed 0. */
+static void test_emergency_post_latches_until_zero_speed(void)
+{
+    httpd_req_t req = make_req(0);
+    s_actuation_ready = true;
+    s_cfg.control_source = 1;
+    TEST_ASSERT_EQUAL(ESP_OK, emergency_post(&req));
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, motor_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"estop\":true"));
+
+    int calls = mock_motor_set_speed_calls;
+    const char *const held[] = { "speed=40&forward=1", "forward=0", "" };
+    for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); ++i) {
+        reset_resp();
+        set_query(held[i]);
+        TEST_ASSERT_EQUAL(ESP_OK, motor_post(&req));
+        TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "emergency stop active"));
+        TEST_ASSERT_TRUE(motor_estop_latched());
+    }
+    TEST_ASSERT_EQUAL_INT(calls, mock_motor_set_speed_calls);
+
+    /* The page cannot release it while the rails own control. */
+    s_cfg.control_source = 0;
+    set_query("speed=0&forward=1");
+    TEST_ASSERT_EQUAL(ESP_OK, motor_post(&req));
+    TEST_ASSERT_TRUE(motor_estop_latched());
+
+    s_cfg.control_source = 1;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, motor_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_FALSE(motor_estop_latched());
+    set_query("speed=40&forward=1");
+    TEST_ASSERT_EQUAL(ESP_OK, motor_post(&req));
+    TEST_ASSERT_EQUAL_UINT8(40, mock_motor_set_speed_value);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, motor_get(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"estop\":false"));
+    mock_motor_speed = 0;
+    s_cfg.control_source = 0;
 }
 
 /* ---------- wifi event handler ---------- */
@@ -1409,7 +1469,6 @@ static settings_config_t make_wifi_cfg(void)
     memset(&cfg, 0, sizeof(cfg));
     cfg.wifi_mode = 1;
     cfg.wifi_tx_dbm = 10;
-    cfg.sta_fallback = 1;
     snprintf(cfg.ap_ssid, sizeof(cfg.ap_ssid), "AP");
     snprintf(cfg.ap_ip, sizeof(cfg.ap_ip), "10.0.0.1");
     return cfg;
@@ -1759,7 +1818,8 @@ static void test_web_deadman_stops_motor_without_heartbeat(void)
     s_cfg.control_source = 1;            /* web owns control */
     mock_timer_now_us = 1000000;
     mock_motor_set_speed_calls = 0;
-    web_control_motion_note(50, true);
+    mock_motor_applied_speed = 50;
+    web_control_motion_note_ip(0, 50, true);
 
     mock_timer_now_us += 5000000;        /* 6 s: inside the 10 s grace */
     TEST_ASSERT_FALSE(web_control_deadman_tick());
@@ -1771,8 +1831,10 @@ static void test_web_deadman_stops_motor_without_heartbeat(void)
     TEST_ASSERT_EQUAL_UINT8(0, mock_motor_set_speed_value);
 
     /* One-shot: a second tick must not issue another stop. */
+    mock_motor_applied_speed = 0;
     TEST_ASSERT_FALSE(web_control_deadman_tick());
     TEST_ASSERT_EQUAL_INT(1, mock_motor_set_speed_calls);
+    mock_motor_applied_speed = 0;
 }
 
 static void test_web_deadman_heartbeat_postpones_stop(void)
@@ -1780,7 +1842,8 @@ static void test_web_deadman_heartbeat_postpones_stop(void)
     s_cfg.control_source = 1;
     mock_timer_now_us = 1000000;
     mock_motor_set_speed_calls = 0;
-    web_control_motion_note(50, true);
+    mock_motor_applied_speed = 50;
+    web_control_motion_note_ip(0, 50, true);
 
     mock_timer_now_us += 9000000;        /* 9 s */
     web_control_heartbeat();             /* /api/status poll */
@@ -1791,6 +1854,32 @@ static void test_web_deadman_heartbeat_postpones_stop(void)
     mock_timer_now_us += 2000000;        /* 11 s since heartbeat */
     TEST_ASSERT_TRUE(web_control_deadman_tick());
     TEST_ASSERT_EQUAL_INT(1, mock_motor_set_speed_calls);
+    mock_motor_applied_speed = 0;
+}
+
+/* A stopped loco has nothing to stop: an old command must not fire later and
+ * cancel a calibration. */
+static void test_web_deadman_forgets_command_at_rest(void)
+{
+    s_cfg.control_source = 1;
+    mock_timer_now_us = 1000000;
+    mock_motor_set_speed_calls = 0;
+    mock_motor_applied_speed = 50;
+    web_control_motion_note_ip(0, 50, true);
+    TEST_ASSERT_FALSE(web_control_deadman_tick());
+    mock_motor_applied_speed = 0;        /* stopped by something else */
+    TEST_ASSERT_FALSE(web_control_deadman_tick());
+    mock_timer_now_us += 11000000;
+    TEST_ASSERT_FALSE(web_control_deadman_tick());
+    TEST_ASSERT_EQUAL_INT(0, mock_motor_set_speed_calls);
+
+    /* Motion is guarded again. */
+    mock_motor_applied_speed = 20;
+    TEST_ASSERT_FALSE(web_control_deadman_tick());
+    mock_timer_now_us += 11000000;
+    TEST_ASSERT_TRUE(web_control_deadman_tick());
+    TEST_ASSERT_EQUAL_INT(1, mock_motor_set_speed_calls);
+    mock_motor_applied_speed = 0;
 }
 
 static void test_web_deadman_inactive_in_rails_mode(void)
@@ -1798,7 +1887,7 @@ static void test_web_deadman_inactive_in_rails_mode(void)
     s_cfg.control_source = 0;            /* DCC owns control */
     mock_timer_now_us = 1000000;
     mock_motor_set_speed_calls = 0;
-    web_control_motion_note(50, true);
+    web_control_motion_note_ip(0, 50, true);
 
     mock_timer_now_us += 20000000;       /* 20 s */
     TEST_ASSERT_FALSE(web_control_deadman_tick());
@@ -1810,6 +1899,7 @@ static void test_web_deadman_other_client_cannot_keep_alive(void)
     s_cfg.control_source = 1;
     mock_timer_now_us = 1000000;
     mock_motor_set_speed_calls = 0;
+    mock_motor_applied_speed = 50;
     web_control_motion_note_ip(0x0A000001u, 50, true);   /* 10.0.0.1 */
     mock_timer_now_us += 5000000;
     web_control_heartbeat_ip(0x0A000002u);               /* different client */
@@ -1817,6 +1907,7 @@ static void test_web_deadman_other_client_cannot_keep_alive(void)
     TEST_ASSERT_TRUE(web_control_deadman_tick());
     TEST_ASSERT_EQUAL_INT(1, mock_motor_set_speed_calls);
     TEST_ASSERT_EQUAL_UINT8(0, mock_motor_set_speed_value);
+    mock_motor_applied_speed = 0;
 }
 
 static void test_web_deadman_same_client_heartbeat_keeps_alive(void)
@@ -1824,6 +1915,7 @@ static void test_web_deadman_same_client_heartbeat_keeps_alive(void)
     s_cfg.control_source = 1;
     mock_timer_now_us = 1000000;
     mock_motor_set_speed_calls = 0;
+    mock_motor_applied_speed = 50;
     web_control_motion_note_ip(0x0A000001u, 50, true);
     mock_timer_now_us += 9000000;
     web_control_heartbeat_ip(0x0A000001u);               /* same client */
@@ -1833,12 +1925,12 @@ static void test_web_deadman_same_client_heartbeat_keeps_alive(void)
     mock_timer_now_us += 2000000;                        /* 11 s since heartbeat */
     TEST_ASSERT_TRUE(web_control_deadman_tick());
     TEST_ASSERT_EQUAL_INT(1, mock_motor_set_speed_calls);
+    mock_motor_applied_speed = 0;
 }
 
 static void test_deadman_clear_and_seed(void)
 {
     web_control_set_clean_stop_cb(NULL);
-    web_control_deadman_clear_client();
 
     s_cfg.control_source = 1;
     s_deadman_speed = 0;
@@ -4359,9 +4451,17 @@ static void test_captive_handler(void)
 {
     httpd_req_t req = make_req(0);
     snprintf(s_ap_ip, sizeof(s_ap_ip), "10.1.2.3");
+    s_ap_active = true;
     TEST_ASSERT_EQUAL(ESP_OK, captive_handler(&req, HTTPD_404_NOT_FOUND));
     TEST_ASSERT_EQUAL_STRING("302 Found", mock_resp_status);
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "10.1.2.3"));
+    /* Client role: no access point, so no AP address to point at. */
+    s_ap_active = false;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, captive_handler(&req, HTTPD_404_NOT_FOUND));
+    TEST_ASSERT_EQUAL_STRING("302 Found", mock_resp_status);
+    TEST_ASSERT_NULL(strstr(mock_resp_hdr, "http://"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_hdr, "Location: /"));
 }
 
 static void test_start_dns_hijack(void)
@@ -4386,6 +4486,34 @@ static void test_stream_idle_retry(void)
     int total = 0;
     TEST_ASSERT_EQUAL(ESP_OK, web_transfer_pipe_upload(&req, f, &total));
     fclose(f);
+}
+
+/* Each allowed retry waits 5 s. Without a reset the 10 s task watchdog would
+ * reboot the decoder before the upload gives up. */
+static void test_stalled_upload_aborts_before_watchdog(void)
+{
+    s_transfer_wdt_subscribed = true;
+    httpd_req_t req = make_req(3);
+    set_body("abc", 3);
+    mock_recv_idle_n = 100;
+    mock_recv_idle_val = HTTPD_SOCK_ERR_TIMEOUT;
+    int before = mock_task_wdt_reset_calls;
+    FILE *f = fopen("web_tmp/audio/pw.bin", "wb");
+    int total = 0;
+    TEST_ASSERT_EQUAL(ESP_FAIL, web_transfer_pipe_upload(&req, f, &total));
+    fclose(f);
+    TEST_ASSERT_EQUAL_INT(before + 3, mock_task_wdt_reset_calls);
+
+    static ota_stream_t stream;
+    memset(&stream, 0, sizeof(stream));
+    stream.req = &req;
+    stream.remaining = 3;
+    uint8_t out[3];
+    before = mock_task_wdt_reset_calls;
+    TEST_ASSERT_EQUAL_INT(-1, ota_stream_read(&stream, out, sizeof(out)));
+    TEST_ASSERT_EQUAL_INT(before + 3, mock_task_wdt_reset_calls);
+    mock_recv_idle_n = 0;
+    s_transfer_wdt_subscribed = false;
 }
 
 static void test_stream_write_fault(void)
@@ -4466,11 +4594,11 @@ static void test_wifi_start_ap_role_keeps_sta_off(void)
     TEST_ASSERT_EQUAL_INT(40, mock_wifi_last_tx_power);
 }
 
-static void test_wifi_start_client_fallback(void)
+/* Nothing to join: the access point is on from the start. */
+static void test_wifi_start_client_without_network(void)
 {
     settings_config_t cfg = make_wifi_cfg();
     cfg.wifi_role = 1;
-    cfg.sta_fallback = 1;
     s_autooff_iter_cap = 1;
     TEST_ASSERT_EQUAL(ESP_OK, wifi_start(&cfg));
     TEST_ASSERT_TRUE(web_wifi_ap_active());
@@ -4478,11 +4606,120 @@ static void test_wifi_start_client_fallback(void)
     TEST_ASSERT_EQUAL_INT(0, mock_wifi_connect_calls);
 }
 
-static void test_wifi_start_client_no_fallback(void)
+static const ip_event_got_ip_t k_got_ip = { .ip_info = { .ip = { .addr = ESP_IP4TOADDR(192, 168, 1, 50) } } };
+
+static void sta_event(int32_t id)
+{
+    wifi_event_sta_connected_t up = { 0 };
+    wifi_event_sta_disconnected_t down = { 0 };
+    wifi_event_handler(NULL, WIFI_EVENT, id,
+                       id == WIFI_EVENT_STA_CONNECTED ? (void *)&up : (void *)&down);
+}
+
+/* One supervisor pass; its own 10 s delay is part of the given time. */
+static void supervisor_after(int64_t seconds)
+{
+    mock_timer_now_us += (seconds - 10) * 1000000LL;
+    s_autooff_iter_cap = 1;
+    wifi_auto_off_task(NULL);
+}
+
+static void start_client(void)
 {
     settings_config_t cfg = make_wifi_cfg();
     cfg.wifi_role = 1;
-    cfg.sta_fallback = 0;
+    cfg.sta_enabled = 1;
+    snprintf(cfg.sta_ssid, sizeof(cfg.sta_ssid), "HomeNet");
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_start(&cfg));
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+}
+
+/* Wrong password, router replaced or out of range: no option to forget. */
+static void test_wifi_client_ap_on_when_network_unavailable(void)
+{
+    start_client();
+    supervisor_after(20);
+    sta_event(WIFI_EVENT_STA_DISCONNECTED); /* a failed attempt */
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+    supervisor_after(10);                   /* 30 s in total */
+    TEST_ASSERT_TRUE(web_wifi_ap_active());
+    TEST_ASSERT_EQUAL(WIFI_MODE_APSTA, mock_wifi_last_mode);
+}
+
+static void test_wifi_client_ap_on_after_later_loss(void)
+{
+    start_client();
+    sta_event(WIFI_EVENT_STA_CONNECTED);
+    wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, (void *)&k_got_ip);
+    supervisor_after(3600);
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+
+    /* A short drop is not a loss. */
+    sta_event(WIFI_EVENT_STA_DISCONNECTED);
+    supervisor_after(20);
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+    sta_event(WIFI_EVENT_STA_CONNECTED);
+    wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, (void *)&k_got_ip);
+    supervisor_after(60);
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+
+    /* The address is gone although the radio link stays up. */
+    wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_LOST_IP, NULL);
+    TEST_ASSERT_FALSE(s_sta_connected);
+    supervisor_after(20);
+    TEST_ASSERT_FALSE(web_wifi_ap_active());
+    supervisor_after(10);
+    TEST_ASSERT_TRUE(web_wifi_ap_active());
+}
+
+/* The router accepted the decoder but gave no address: still unreachable. */
+static void test_wifi_client_ap_on_without_dhcp_address(void)
+{
+    start_client();
+    sta_event(WIFI_EVENT_STA_CONNECTED);
+    TEST_ASSERT_FALSE(s_sta_connected);
+    int connects = mock_wifi_connect_calls;
+    supervisor_after(30);
+    TEST_ASSERT_TRUE(web_wifi_ap_active());
+    TEST_ASSERT_EQUAL_INT(connects, mock_wifi_connect_calls); /* link kept for DHCP */
+    wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, (void *)&k_got_ip);
+    TEST_ASSERT_TRUE(s_sta_connected);
+}
+
+/* "Disconnect" in client role: access point first, then the station. */
+static void test_wifi_sta_disconnect_keeps_decoder_reachable(void)
+{
+    httpd_req_t req = make_req(0);
+    start_client();
+    s_cfg.wifi_role = 1;
+    s_cfg.sta_enabled = 1;
+    snprintf(s_cfg.ap_ssid, sizeof(s_cfg.ap_ssid), "My\"AP");
+    snprintf(s_cfg.ap_ip, sizeof(s_cfg.ap_ip), "10.0.0.1");
+    set_query("connect=0");
+
+    /* The access point cannot start: refuse and change nothing. */
+    mock_wifi_set_config_ret = ESP_FAIL;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "access point not started"));
+    TEST_ASSERT_EQUAL_INT(0, mock_wifi_disconnect_calls);
+    TEST_ASSERT_EQUAL_UINT8(1, s_cfg.sta_enabled);
+    TEST_ASSERT_FALSE(web_maintenance_active());
+
+    mock_wifi_set_config_ret = 0;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
+    TEST_ASSERT_TRUE(web_wifi_ap_active());
+    TEST_ASSERT_EQUAL_INT(1, mock_wifi_disconnect_calls);
+    TEST_ASSERT_EQUAL_UINT8(0, s_cfg.sta_enabled);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ap_ssid\":\"My\\\"AP\""));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ap_ip\":\"10.0.0.1\""));
+}
+
+static void test_wifi_start_client_joins_network(void)
+{
+    settings_config_t cfg = make_wifi_cfg();
+    cfg.wifi_role = 1;
     cfg.sta_enabled = 1;
     snprintf(cfg.sta_ssid, sizeof(cfg.sta_ssid), "HomeNet");
     s_autooff_iter_cap = 1;
@@ -4507,7 +4744,6 @@ static void test_wifi_get(void)
     s_sta_enabled = true;
     s_sta_connected = true;
     s_ap_active = true;
-    s_cfg.sta_fallback = 1;
     snprintf(s_sta_ip, sizeof(s_sta_ip), "192.168.1.50");
     s_sta_rssi = -55;
     TEST_ASSERT_EQUAL(ESP_OK, wifi_get(&req));
@@ -4519,7 +4755,6 @@ static void test_wifi_get(void)
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"tx_min\":5"));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"tx_max\":20"));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_enabled\":1"));
-    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_fallback\":1"));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ap_active\":1"));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_connected\":1"));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_ssid\":\"Home\""));
@@ -4538,7 +4773,7 @@ static void test_wifi_get(void)
 static void test_wifi_post(void)
 {
     httpd_req_t req = make_req(0);
-    set_query("ap_ssid=NewAP&ap_password=longenough&auto_off_min=7&ap_ip=10.5.5.5&tx_dbm=15&role=1&sta_fallback=0");
+    set_query("ap_ssid=NewAP&ap_password=longenough&auto_off_min=7&ap_ip=10.5.5.5&tx_dbm=15&role=1");
     TEST_ASSERT_EQUAL(ESP_OK, wifi_post(&req));
     TEST_ASSERT_EQUAL_STRING("NewAP", s_cfg.ap_ssid);
     TEST_ASSERT_EQUAL_STRING("longenough", s_cfg.ap_password);
@@ -4546,7 +4781,6 @@ static void test_wifi_post(void)
     TEST_ASSERT_EQUAL_UINT8(7, s_cfg.auto_off_min);
     TEST_ASSERT_EQUAL_UINT8(15, s_cfg.wifi_tx_dbm);
     TEST_ASSERT_EQUAL_UINT8(1, s_cfg.wifi_role);
-    TEST_ASSERT_EQUAL_UINT8(0, s_cfg.sta_fallback);
     TEST_ASSERT_EQUAL_INT(1, mock_esp_restart_calls);
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "reboot"));
     web_maintenance_end(); /* esp_restart does not return on the target. */
@@ -4614,7 +4848,7 @@ static void test_wifi_sta_post(void)
 {
     httpd_req_t req = make_req(0);
     s_wifi_started = true;
-    set_query("connect=1&ssid=Home&password=homepass1&fallback=0");
+    set_query("connect=1&ssid=Home&password=homepass1");
     TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
     TEST_ASSERT_EQUAL_UINT8(1, s_cfg.sta_enabled);
     TEST_ASSERT_EQUAL_STRING("Home", s_cfg.sta_ssid);
@@ -4622,7 +4856,6 @@ static void test_wifi_sta_post(void)
     TEST_ASSERT_EQUAL_INT(1, mock_wifi_connect_calls);
     TEST_ASSERT_EQUAL_INT(1, mock_settings_save_calls);
     TEST_ASSERT_EQUAL_UINT8(1, s_cfg.wifi_role);
-    TEST_ASSERT_EQUAL_UINT8(0, s_cfg.sta_fallback);
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_enabled\":1"));
 
     /* Empty password means the upstream network is open. */
@@ -4649,10 +4882,11 @@ static void test_wifi_sta_post(void)
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "ssid required"));
 
     reset_resp();
+    int disconnects = mock_wifi_disconnect_calls;
     set_query("connect=0");
     TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
     TEST_ASSERT_EQUAL_UINT8(0, s_cfg.sta_enabled);
-    TEST_ASSERT_EQUAL_INT(1, mock_wifi_disconnect_calls);
+    TEST_ASSERT_EQUAL_INT(disconnects + 1, mock_wifi_disconnect_calls);
 
     /* Apply failure is reported, but the credentials are already durable. */
     reset_resp();
@@ -4662,6 +4896,36 @@ static void test_wifi_sta_post(void)
     TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":false"));
     TEST_ASSERT_EQUAL_UINT8(1, s_cfg.sta_enabled);
+}
+
+/* Connecting to another network must leave the current one first: the driver
+ * ignores a connect request while it is linked. */
+static void test_wifi_sta_post_switches_network(void)
+{
+    httpd_req_t req = make_req(0);
+    s_wifi_started = true;
+    s_client_role = true;
+    s_sta_enabled = false;
+    set_query("connect=1&ssid=First&password=homepass1");
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
+    TEST_ASSERT_EQUAL_INT(0, mock_wifi_disconnect_calls);
+
+    s_sta_associated = true;
+    s_sta_connected = true;
+    snprintf(s_sta_ip, sizeof(s_sta_ip), "192.168.1.50");
+    reset_resp();
+    /* The answer leaves before the link drops, so a failed switch cannot be in it. */
+    mock_wifi_connect_ret = ESP_FAIL;
+    set_query("connect=1&ssid=Second&password=homepass2");
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
+    mock_wifi_connect_ret = 0;
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_ssid\":\"Second\""));
+    TEST_ASSERT_EQUAL_INT(1, mock_wifi_disconnect_calls);
+    TEST_ASSERT_EQUAL_INT(2, mock_wifi_connect_calls);
+    TEST_ASSERT_FALSE(s_sta_connected);
+    TEST_ASSERT_FALSE(s_sta_associated); /* the supervisor may retry */
+    TEST_ASSERT_TRUE(s_sta_enabled);
 }
 
 static void test_wifi_scan_get(void)
@@ -4737,6 +5001,24 @@ static void test_device_get_post(void)
     reset_resp();
     TEST_ASSERT_EQUAL(ESP_OK, device_post(&req));
     TEST_ASSERT_EQUAL_STRING("NewName", s_cfg.device_name);
+
+    /* 32 Cyrillic letters fit; one byte more is refused, not silently ignored. */
+    char q[256] = "name=";
+    for (int i = 0; i < 32; ++i) strcat(q, "%D0%96");
+    set_query(q);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, device_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_EQUAL_UINT32(64, strlen(s_cfg.device_name));
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, device_get(&req));
+    TEST_ASSERT_EQUAL_CHAR('}', mock_resp_body[strlen(mock_resp_body) - 1U]);
+    strcat(q, "x");
+    set_query(q);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, device_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "name too long"));
+    TEST_ASSERT_EQUAL_UINT32(64, strlen(s_cfg.device_name));
 }
 
 static void test_control_source_post_invalid_and_mode_read_fail(void)
@@ -5132,6 +5414,9 @@ static void test_log_get(void)
     TEST_ASSERT_EQUAL(ESP_OK, log_get(&req));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"tag\":\"T2\""));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "first"));
+    char boot[32];
+    snprintf(boot, sizeof(boot), "\"boot\":%lu}", (unsigned long)s_evlog_boot);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, boot));
 
     reset_resp();
     char q[32];
@@ -7209,6 +7494,14 @@ static void test_graph_projects_get_error(void)
     TEST_ASSERT_EQUAL_STRING("500 Internal Server Error", mock_resp_status);
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":false"));
     mock_graph_list_err = ESP_OK;
+
+    /* An overfull store still shows a full page, so projects can be deleted. */
+    test_list_overflow = true;
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, graph_projects_get(&req));
+    test_list_overflow = false;
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"id\":\"p63\""));
 }
 
 static void test_graph_query_values_are_not_truncated_or_ambiguous(void)
@@ -7335,7 +7628,7 @@ static void test_library_delete_refuses_track_and_binding(void)
 
 static void test_pack_journal_prepared_rolls_back_at_boot(void)
 {
-    char old_names[1][WEB_LIB_NAME_MAX];
+    char old_names[1][PACK_JOURNAL_FILE_MAX];
     char new_names[1][PACK_JOURNAL_FILE_MAX];
     memset(old_names, 0, sizeof(old_names));
     memset(new_names, 0, sizeof(new_names));
@@ -7372,7 +7665,7 @@ static void test_pack_journal_prepared_rolls_back_at_boot(void)
 
 static void test_pack_journal_long_name_rolls_back(void)
 {
-    char old_names[1][WEB_LIB_NAME_MAX];
+    char old_names[1][PACK_JOURNAL_FILE_MAX];
     char new_names[1][PACK_JOURNAL_FILE_MAX];
     char long_name[PACK_JOURNAL_FILE_MAX];
     char long_path[160];
@@ -7417,7 +7710,7 @@ static void test_pack_journal_long_name_rolls_back(void)
 
 static void test_pack_journal_retry_preserves_restored_overlap(void)
 {
-    char old_names[1][WEB_LIB_NAME_MAX];
+    char old_names[1][PACK_JOURNAL_FILE_MAX];
     char new_names[1][PACK_JOURNAL_FILE_MAX];
     memset(old_names, 0, sizeof(old_names));
     memset(new_names, 0, sizeof(new_names));
@@ -7452,7 +7745,7 @@ static void test_pack_journal_retry_preserves_restored_overlap(void)
 
 static void test_pack_rollback_respects_newer_selection(void)
 {
-    char old_names[1][WEB_LIB_NAME_MAX];
+    char old_names[1][PACK_JOURNAL_FILE_MAX];
     memset(old_names, 0, sizeof(old_names));
     snprintf(old_names[0], sizeof(old_names[0]), "old.wav");
     MKDIR("web_tmp/audio/.pbsel");
@@ -7498,7 +7791,7 @@ static void test_pack_rollback_respects_newer_selection(void)
 
 static void test_pack_journal_committed_cleans_backups(void)
 {
-    char old_names[1][WEB_LIB_NAME_MAX];
+    char old_names[1][PACK_JOURNAL_FILE_MAX];
     memset(old_names, 0, sizeof(old_names));
     snprintf(old_names[0], sizeof(old_names[0]), "old.wav");
     MKDIR("web_tmp/audio/.pbcommitted");
@@ -7534,6 +7827,260 @@ static void test_pack_success_removes_journal(void)
     TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
     TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
     TEST_ASSERT_FALSE(file_exists(PACK_JOURNAL_PATH));
+}
+
+static unsigned backup_dirs(void)
+{
+    unsigned n = 0;
+    DIR *d = opendir("web_tmp/audio");
+    TEST_ASSERT_NOT_NULL(d);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) if (!strncmp(e->d_name, ".pb", 3)) ++n;
+    closedir(d);
+    return n;
+}
+
+static void assert_manifest(const char *expected)
+{
+    char got[8] = { 0 };
+    FILE *f = fopen("web_tmp/audio/tracks.txt", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    (void)fread(got, 1, sizeof(got) - 1U, f);
+    fclose(f);
+    TEST_ASSERT_EQUAL_STRING(expected, got);
+}
+
+static esp_err_t upload_over_old_library(const char *name)
+{
+    write_fixture("web_tmp/audio/old.wav", "OLD", 3);
+    write_fixture("web_tmp/audio/tracks.txt", "OLD", 3);
+    uint8_t pcm[16] = { 0 };
+    uint8_t pack[128];
+    size_t n = pack_test_build(pack, name, pcm, sizeof(pcm));
+    set_body(pack, n);
+    httpd_req_t req = make_req(n);
+    reset_resp();
+    return audio_pack_upload_post(&req);
+}
+
+/* Power loss / failure after the metadata step but before COMMITTED: boot must
+ * restore the old manifest, not import the already rewritten one. */
+static void test_pack_rollback_restores_old_manifest(void)
+{
+    test_manifest_rewrite = true;
+    test_manifest_err = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("mfnew"));
+    test_manifest_rewrite = false;
+    test_manifest_err = ESP_OK;
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    assert_manifest("NEW");
+    TEST_ASSERT_TRUE(file_exists(PACK_JOURNAL_PATH));
+
+    test_manifest_load_calls = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+    assert_manifest("OLD");
+    TEST_ASSERT_EQUAL_UINT32(1, test_manifest_load_calls);
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/mfnew.wav"));
+    TEST_ASSERT_FALSE(file_exists(PACK_JOURNAL_PATH));
+    TEST_ASSERT_EQUAL_UINT32(0, backup_dirs());
+}
+
+/* An import interrupted on v0.38 is still rolled back after the update. */
+static void test_pack_journal_of_previous_version_is_replayed(void)
+{
+    MKDIR("web_tmp/audio/.pbv3");
+    write_fixture("web_tmp/audio/.pbv3/old.wav", "OLD", 3);
+    write_fixture("web_tmp/audio/new.wav", "NEW", 3);
+    pack_journal_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "AURAPKJ3", 8);
+    hdr.phase = PACK_JOURNAL_PREPARED;
+    hdr.old_count = hdr.new_count = 1;
+    snprintf(hdr.backup_dir, sizeof(hdr.backup_dir), "web_tmp/audio/.pbv3");
+    char old_name[64] = "old.wav", new_name[PACK_JOURNAL_FILE_MAX] = "new.wav";
+    FILE *f = fopen(PACK_JOURNAL_PATH, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fwrite(&hdr, sizeof(hdr), 1, f);
+    fwrite(old_name, sizeof(old_name), 1, f);
+    fwrite(new_name, sizeof(new_name), 1, f);
+    fclose(f);
+    TEST_ASSERT_EQUAL(ESP_OK, web_recover_pack_journal());
+    assert_fixture("web_tmp/audio/old.wav", "OLD", 3);
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/new.wav"));
+    TEST_ASSERT_FALSE(dir_exists("web_tmp/audio/.pbv3"));
+}
+
+/* A sound installed over USB with a 63-byte name must survive a failed import. */
+static void test_pack_rollback_keeps_longest_old_name(void)
+{
+    char path[128] = "web_tmp/audio/";
+    size_t base = strlen(path);
+    memset(path + base, 'n', 63);
+    snprintf(path + base + 63, sizeof(path) - base - 63, ".wav");
+    write_fixture(path, "LONG", 4);
+    test_manifest_err = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("n1"));
+    test_manifest_err = ESP_OK;
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+    assert_fixture(path, "LONG", 4);
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/n1.wav"));
+
+    /* It belongs to the transaction, so a successful import replaces it too. */
+    s_pack_reboot_required = false; /* the recovery above is the reboot */
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("n2"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_FALSE(file_exists(path));
+}
+
+/* A name that cannot be used in a scheme is refused at the header. */
+static void test_pack_name_limit_is_59_bytes(void)
+{
+    char name[61];
+    memset(name, 'm', 60);
+    name[60] = '\0';
+    write_fixture("web_tmp/audio/old.wav", "OLD", 3);
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library(name));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_send_err_msg, "sound name too long"));
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
+    name[59] = '\0';
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library(name));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+
+    char base[WEB_LIB_NAME_MAX];
+    TEST_ASSERT_TRUE(web_lib_base_name(
+        "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm.wav", base, sizeof(base)));
+    TEST_ASSERT_NULL(strchr(base, '.'));
+}
+
+/* A scheme that cannot be saved must stop the import before the old library
+ * is touched, and the editor must see the reason. */
+static void test_project_limit_is_reported_before_changes(void)
+{
+    write_fixture("web_tmp/audio/old.wav", "OLD", 3);
+    uint8_t pcm[16] = { 0 };
+    uint8_t pack[4096];
+    size_t n = pack_test_build_scheme(pack, "new", pcm, sizeof(pcm),
+                                      pack_scheme_fixture, strlen(pack_scheme_fixture));
+    set_body(pack, n);
+    httpd_req_t req = make_req(n);
+    reset_resp();
+    mock_graph_room_err = ESP_ERR_INVALID_SIZE;
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "too many saved projects"));
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/new.wav"));
+    TEST_ASSERT_FALSE(file_exists(PACK_JOURNAL_PATH));
+
+    set_body(pack_scheme_fixture, strlen(pack_scheme_fixture));
+    req = make_req(strlen(pack_scheme_fixture));
+    snprintf(mock_content_type, sizeof(mock_content_type), "application/json");
+    set_query("id=x&expectedRevision=0");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, graph_save_post(&req));
+    mock_graph_room_err = ESP_OK;
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "Too many saved projects"));
+}
+
+static uint8_t lib_volume(const char *name)
+{
+    return audio_library_volume_lookup(name);
+}
+
+/* The rollback returns the per-file volumes together with the sounds. */
+static void test_pack_rollback_restores_volumes(void)
+{
+    for (int had_volumes = 1; had_volumes >= 0; --had_volumes) {
+        s_pack_reboot_required = false;
+        (void)remove("web_tmp/audio/volumes.txt");
+        if (had_volumes) TEST_ASSERT_EQUAL(ESP_OK, audio_library_volume_set("old", 35));
+        test_manifest_err = ESP_FAIL;
+        TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("volnew"));
+        test_manifest_err = ESP_OK;
+        TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+        TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+        TEST_ASSERT_EQUAL_UINT8(had_volumes ? 35 : 100, lib_volume("old"));
+        web_vol_t v[4];
+        TEST_ASSERT_EQUAL_UINT32(had_volumes ? 1 : 0, web_vol_load(v, 4)); /* no "volnew" */
+        TEST_ASSERT_EQUAL_UINT32(0, backup_dirs());
+    }
+}
+
+/* Retrying a failed import without a reboot used to report success and then
+ * lose the new library at the next boot. */
+static void test_pack_retry_waits_for_boot_recovery(void)
+{
+    test_manifest_err = ESP_FAIL;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("retrya"));
+    test_manifest_err = ESP_OK;
+    TEST_ASSERT_EQUAL_UINT32(1, backup_dirs());
+
+    uint8_t pcm[16] = { 0 };
+    uint8_t pack[128];
+    size_t n = pack_test_build(pack, "retryb", pcm, sizeof(pcm));
+    set_body(pack, n);
+    httpd_req_t req = make_req(n);
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, audio_pack_upload_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":false"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "reboot the decoder"));
+    TEST_ASSERT_TRUE(file_exists(PACK_JOURNAL_PATH));
+    TEST_ASSERT_EQUAL_UINT32(1, backup_dirs());
+
+    /* Reboot: the old library is back, and the import works again. */
+    s_pack_reboot_required = false;
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("retryb"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_EQUAL_UINT32(0, backup_dirs());
+    TEST_ASSERT_EQUAL(ESP_OK, web_storage_recovery());
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/retryb.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/old.wav"));
+}
+
+static void test_pack_manifest_copy_leaves_no_traces(void)
+{
+    test_manifest_rewrite = true;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("mfok"));
+    test_manifest_rewrite = false;
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"recovery_cleanup_pending\":false"));
+    assert_manifest("NEW");
+    TEST_ASSERT_EQUAL_UINT32(0, backup_dirs());
+
+    /* A failure before the metadata step keeps the live manifest untouched. */
+    (void)remove("web_tmp/audio/mfok.wav");
+    test_rename_fail_at = test_rename_calls + 5; /* journal, manifest, volumes, old.wav, publish */
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("mffail"));
+    test_rename_fail_at = 0;
+    TEST_ASSERT_EQUAL_INT(HTTPD_500_INTERNAL_SERVER_ERROR, mock_resp_send_err_code);
+    TEST_ASSERT_TRUE(file_exists("web_tmp/audio/old.wav"));
+    TEST_ASSERT_FALSE(file_exists("web_tmp/audio/mffail.wav"));
+    assert_manifest("OLD");
+    TEST_ASSERT_EQUAL_UINT32(0, backup_dirs());
+    TEST_ASSERT_FALSE(file_exists(PACK_MANIFEST_TMP));
+}
+
+/* The steps after the last received byte must feed the watchdog too. */
+static void test_pack_install_feeds_twdt_per_old_file(void)
+{
+    s_transfer_wdt_subscribed = true;
+    int start = mock_task_wdt_reset_calls;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("wdta"));
+    int base = mock_task_wdt_reset_calls - start;
+    (void)remove("web_tmp/audio/wdta.wav");
+    for (int i = 0; i < 5; ++i) {
+        char path[64];
+        snprintf(path, sizeof(path), "web_tmp/audio/extra%d.wav", i);
+        write_fixture(path, "OLD", 3);
+    }
+    start = mock_task_wdt_reset_calls;
+    TEST_ASSERT_EQUAL(ESP_OK, upload_over_old_library("wdtb"));
+    s_transfer_wdt_subscribed = false;
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_TRUE(mock_task_wdt_reset_calls - start >= base + 15); /* check, move, delete */
 }
 
 static void test_cv_write_reloads_multifunction_cvs(void)
@@ -7617,7 +8164,6 @@ static void test_wifi_reset_preserves_non_wifi_settings(void)
     s_cfg.wifi_tx_dbm = 20;
     s_cfg.wifi_role = 1;
     s_cfg.sta_enabled = 1;
-    s_cfg.sta_fallback = 0;
     snprintf(s_cfg.sta_ssid, sizeof(s_cfg.sta_ssid), "Home");
     snprintf(s_cfg.sta_password, sizeof(s_cfg.sta_password), "homepass1");
     mock_settings_save_calls = 0;
@@ -7638,7 +8184,6 @@ static void test_wifi_reset_preserves_non_wifi_settings(void)
     TEST_ASSERT_EQUAL_UINT8(10, s_cfg.wifi_tx_dbm);
     TEST_ASSERT_EQUAL_UINT8(0, s_cfg.wifi_role);
     TEST_ASSERT_EQUAL_UINT8(0, s_cfg.sta_enabled);
-    TEST_ASSERT_EQUAL_UINT8(1, s_cfg.sta_fallback);
     TEST_ASSERT_EQUAL_STRING("", s_cfg.sta_ssid);
     TEST_ASSERT_EQUAL_STRING("", s_cfg.sta_password);
     TEST_ASSERT_EQUAL_INT(1, mock_settings_save_calls);
@@ -8374,6 +8919,91 @@ static void test_audio_pack_upload_graph_reference_guards(void)
     mock_graph_referenced = false;
 }
 
+/* ---------- audit 2026-12-24 regressions ---------- */
+/* Fill the stack area the next call will use, so a read of an uninitialised
+ * local is deterministic instead of depending on earlier tests. */
+static void poison_stack(void)
+{
+    volatile uint8_t junk[8192];
+    for (size_t i = 0; i < sizeof(junk); ++i) junk[i] = 0xA5U;
+}
+
+static void test_reconcile_keeps_bindings_before_pruned_one(void)
+{
+    bool slots[SETTINGS_MAX_TRACKS + 1] = { false };
+    memset(s_func_map, 0, sizeof(s_func_map));
+    memset(s_func_bind, 0, sizeof(s_func_bind));
+    s_func_bind_count = 3;
+    for (unsigned i = 0; i < 3U; ++i) {
+        s_func_bind[i].used = 1;
+        s_func_bind[i].fn = (uint8_t)(i + 1U);
+        s_func_bind[i].target_type = i < 2U ? FUNC_TARGET_OUTPUT : FUNC_TARGET_SLOT;
+        s_func_bind[i].target_id = i < 2U ? (uint8_t)(i + 1U) : 5U;
+    }
+    s_func_mutex = (SemaphoreHandle_t)1;
+
+    poison_stack();
+    TEST_ASSERT_EQUAL(ESP_OK, web_func_reconcile_slots(slots));
+    TEST_ASSERT_EQUAL_UINT32(2, s_func_bind_count);
+    for (unsigned i = 0; i < 2U; ++i) {
+        TEST_ASSERT_EQUAL_UINT8(1, s_func_bind[i].used);
+        TEST_ASSERT_EQUAL_UINT8(i + 1U, s_func_bind[i].fn);
+        TEST_ASSERT_EQUAL_UINT8(FUNC_TARGET_OUTPUT, s_func_bind[i].target_type);
+        TEST_ASSERT_EQUAL_UINT8(i + 1U, s_func_bind[i].target_id);
+    }
+}
+
+static void test_web_cv8_reset_applies_default_volume(void)
+{
+    httpd_req_t req = make_req(0);
+    s_cfg.master_volume = 100;
+    mock_audio_last_volume = 100;
+    mock_cv[63] = 51; /* what settings_cv_write(8, 8) leaves behind: 20 % */
+    set_query("index=8&value=8");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, cv_write_post(&req));
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"ok\":true"));
+    TEST_ASSERT_EQUAL_UINT8(20, mock_audio_last_volume);
+    TEST_ASSERT_EQUAL_UINT8(20, s_cfg.master_volume);
+}
+
+static void test_wifi_sta_reply_escapes_ssid(void)
+{
+    httpd_req_t req = make_req(0);
+    s_wifi_started = true;
+    set_query("connect=1&ssid=My%22Net&password=homepass1");
+    reset_resp();
+    TEST_ASSERT_EQUAL(ESP_OK, wifi_sta_post(&req));
+    TEST_ASSERT_EQUAL_STRING("My\"Net", s_cfg.sta_ssid);
+    TEST_ASSERT_NOT_NULL(strstr(mock_resp_body, "\"sta_ssid\":\"My\\\"Net\""));
+}
+
+static void test_wav_probe_rejects_wrapping_chunk_size(void)
+{
+    /* The data size wraps body+size below the file length. The spare "fmt "
+     * bytes look like a chunk that ends the file, so the scan terminates even
+     * where the wrapped position moves backwards (32-bit long). */
+    uint8_t w[64];
+    memset(w, 0, sizeof(w));
+    memcpy(w, "RIFF", 4); wr_le32(w + 4, 56);
+    memcpy(w + 8, "WAVEfmt ", 8); wr_le32(w + 16, 24);
+    wr_le16(w + 20, 1); wr_le16(w + 22, 1);
+    wr_le32(w + 24, 44100); wr_le32(w + 28, 88200);
+    wr_le16(w + 32, 2); wr_le16(w + 34, 16);
+    memcpy(w + 36, "junk", 4); wr_le32(w + 40, 20);
+    memcpy(w + 44, "data", 4); wr_le32(w + 48, 0xFFFFFFF0U);
+    write_fixture("web_tmp/audio/wrap.wav", w, sizeof(w));
+    uint16_t format, channels, block_align, bits, spb;
+    uint32_t rate, data_off = 0, data_len = 0;
+    FILE *f = fopen("web_tmp/audio/wrap.wav", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    bool ok = web_wav_probe(f, &format, &channels, &rate, &block_align, &bits, &spb,
+                            &data_off, &data_len);
+    fclose(f);
+    remove("web_tmp/audio/wrap.wav");
+    TEST_ASSERT_FALSE(ok);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -8434,6 +9064,7 @@ int main(void)
     RUN_TEST(test_web_log_event_utf8_and_truncation);
     RUN_TEST(test_control_is_rails);
     RUN_TEST(test_emergency_post_cuts_all_and_clears_functions);
+    RUN_TEST(test_emergency_post_latches_until_zero_speed);
     RUN_TEST(test_wifi_event_handler);
     RUN_TEST(test_wifi_pick_channel_scan_fail);
     RUN_TEST(test_wifi_pick_channel_no_aps);
@@ -8469,8 +9100,12 @@ int main(void)
     RUN_TEST(test_wifi_start_max_tx_power);
     RUN_TEST(test_wifi_start_sta_connect);
     RUN_TEST(test_wifi_start_ap_role_keeps_sta_off);
-    RUN_TEST(test_wifi_start_client_fallback);
-    RUN_TEST(test_wifi_start_client_no_fallback);
+    RUN_TEST(test_wifi_start_client_without_network);
+    RUN_TEST(test_wifi_client_ap_on_when_network_unavailable);
+    RUN_TEST(test_wifi_client_ap_on_after_later_loss);
+    RUN_TEST(test_wifi_client_ap_on_without_dhcp_address);
+    RUN_TEST(test_wifi_sta_disconnect_keeps_decoder_reachable);
+    RUN_TEST(test_wifi_start_client_joins_network);
     RUN_TEST(test_wifi_start_client_timeout);
     RUN_TEST(test_wifi_start_ap_netif_null);
     RUN_TEST(test_wifi_start_get_ip_fail);
@@ -8486,6 +9121,7 @@ int main(void)
     RUN_TEST(test_web_deadman_stops_motor_without_heartbeat);
     RUN_TEST(test_web_deadman_heartbeat_postpones_stop);
     RUN_TEST(test_web_deadman_inactive_in_rails_mode);
+    RUN_TEST(test_web_deadman_forgets_command_at_rest);
     RUN_TEST(test_web_deadman_other_client_cannot_keep_alive);
     RUN_TEST(test_web_deadman_same_client_heartbeat_keeps_alive);
     RUN_TEST(test_deadman_clear_and_seed);
@@ -8603,6 +9239,7 @@ int main(void)
     RUN_TEST(test_captive_handler);
     RUN_TEST(test_start_dns_hijack);
     RUN_TEST(test_stream_idle_retry);
+    RUN_TEST(test_stalled_upload_aborts_before_watchdog);
     RUN_TEST(test_stream_write_fault);
     RUN_TEST(test_stream_read_failure);
     RUN_TEST(test_stream_receive_limit);
@@ -8612,6 +9249,7 @@ int main(void)
     RUN_TEST(test_wifi_post);
     RUN_TEST(test_wifi_tx_post);
     RUN_TEST(test_wifi_sta_post);
+    RUN_TEST(test_wifi_sta_post_switches_network);
     RUN_TEST(test_wifi_scan_get);
     RUN_TEST(test_wifi_and_factory_reset);
     RUN_TEST(test_device_get_post);
@@ -8665,6 +9303,15 @@ int main(void)
     RUN_TEST(test_pack_rollback_respects_newer_selection);
     RUN_TEST(test_pack_journal_committed_cleans_backups);
     RUN_TEST(test_pack_success_removes_journal);
+    RUN_TEST(test_pack_rollback_restores_old_manifest);
+    RUN_TEST(test_pack_rollback_restores_volumes);
+    RUN_TEST(test_project_limit_is_reported_before_changes);
+    RUN_TEST(test_pack_journal_of_previous_version_is_replayed);
+    RUN_TEST(test_pack_rollback_keeps_longest_old_name);
+    RUN_TEST(test_pack_name_limit_is_59_bytes);
+    RUN_TEST(test_pack_retry_waits_for_boot_recovery);
+    RUN_TEST(test_pack_manifest_copy_leaves_no_traces);
+    RUN_TEST(test_pack_install_feeds_twdt_per_old_file);
     RUN_TEST(test_cv_write_reloads_multifunction_cvs);
     RUN_TEST(test_binding_json_grows_with_count);
     RUN_TEST(test_ota_deadline_scales_with_length);
@@ -8683,5 +9330,9 @@ int main(void)
     RUN_TEST(test_audio_pack_upload_guard_and_oom_errors);
     RUN_TEST(test_audio_pack_upload_invalid_embedded_scheme);
     RUN_TEST(test_audio_pack_upload_graph_reference_guards);
+    RUN_TEST(test_reconcile_keeps_bindings_before_pruned_one);
+    RUN_TEST(test_web_cv8_reset_applies_default_volume);
+    RUN_TEST(test_wifi_sta_reply_escapes_ssid);
+    RUN_TEST(test_wav_probe_rejects_wrapping_chunk_size);
     return UNITY_END();
 }

@@ -73,6 +73,7 @@ static esp_err_t s_i2s_enable_err;
 static bool s_i2s_force_write;
 static esp_err_t s_i2s_write_err;
 static size_t s_i2s_write_bytes;
+static int16_t s_i2s_last_sample;
 static BaseType_t audio_test_take(SemaphoreHandle_t mutex, TickType_t ticks)
 {
     BaseType_t result = xSemaphoreTake(mutex, ticks);
@@ -104,6 +105,9 @@ static esp_err_t audio_test_i2s_write(i2s_chan_handle_t channel, const void *dat
                                      size_t size, size_t *written, uint32_t timeout)
 {
     TEST_ASSERT_EQUAL(0, s_request_lock_depth);
+    if (size >= sizeof(int16_t)) {
+        memcpy(&s_i2s_last_sample, (const uint8_t *)data + size - sizeof(int16_t), sizeof(int16_t));
+    }
     if (s_i2s_force_write) {
         if (written != NULL) { *written = s_i2s_write_bytes; }
         return s_i2s_write_err;
@@ -348,6 +352,7 @@ void setUp(void)
     s_i2s_force_write = false;
     s_i2s_write_err = ESP_OK;
     s_i2s_write_bytes = 0;
+    s_i2s_last_sample = 0;
     mock_mutex_create_fail = 0;
     s_volume = 100;
     /* The anti-click envelope is exercised by dedicated tests; keep the
@@ -376,30 +381,30 @@ void tearDown(void)
 static void test_validate_wav_accepts_pcm16(void)
 {
     make_wav(s_path_mono, 1, 22050, 1, 16, 8, false);
-    TEST_ASSERT_EQUAL(ESP_OK, audio_validate_wav(s_path_mono));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_mono));
 
     make_wav(s_path_stereo, 2, 44100, 1, 16, 8, false);
-    TEST_ASSERT_EQUAL(ESP_OK, audio_validate_wav(s_path_stereo));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_stereo));
 }
 
 static void test_validate_wav_skips_extra_chunks(void)
 {
     make_wav(s_path_mono, 1, 22050, 1, 16, 8, true);
-    TEST_ASSERT_EQUAL(ESP_OK, audio_validate_wav(s_path_mono));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_mono));
 }
 
 static void test_validate_wav_rejects_non_pcm16(void)
 {
     make_wav(s_path_bad, 1, 22050, 1, 8, 8, false); /* 8-bit */
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
 
     make_wav(s_path_bad, 1, 22050, 3, 16, 8, false); /* IEEE float */
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
 }
 
 static void test_validate_wav_rejects_missing(void)
 {
-    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, audio_inspect_wav(s_path_bad));
 }
 
 static void test_validate_wav_rejects_non_riff(void)
@@ -408,7 +413,7 @@ static void test_validate_wav_rejects_non_riff(void)
     TEST_ASSERT_NOT_NULL(f);
     fwrite("NOPEnopeNOPE", 1, 12, f);
     fclose(f);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
 }
 
 /* ---- voice_start parsing ---- */
@@ -476,23 +481,23 @@ static void test_voice_fill_passes_samples(void)
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
 
-    int16_t mix[2] = { 0, 0 };
+    int32_t mix[2] = { 0, 0 };
     (void)voice_fill(&st, mix, 2);
     TEST_ASSERT_EQUAL_INT16(1000, mix[0]);
     TEST_ASSERT_EQUAL_INT16(2000, mix[1]);
     voice_close(&st);
 }
 
-static void test_voice_fill_clips(void)
+static void test_voice_fill_keeps_true_sum(void)
 {
     make_wav(s_path_mono, 1, 22050, 1, 16, 8, false);
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
 
-    int16_t mix[1] = { 32000 };
+    int32_t mix[1] = { 32000 };
     (void)voice_fill(&st, mix, 1);
-    TEST_ASSERT_EQUAL_INT16(32767, mix[0]); /* 32000 + 1000 saturates */
+    TEST_ASSERT_EQUAL_INT32(33000, mix[0]); /* the block limiter scales, not the voice */
     voice_close(&st);
 }
 
@@ -503,9 +508,24 @@ static void test_voice_fill_applies_volume(void)
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 50));
 
-    int16_t mix[1] = { 0 };
+    int32_t mix[1] = { 0 };
     (void)voice_fill(&st, mix, 1);
     TEST_ASSERT_EQUAL_INT16(500, mix[0]); /* 1000 * (50 * 100 / 100) / 100 */
+    voice_close(&st);
+}
+
+/* 5 % master and a 19 % voice: quiet, not silent. */
+static void test_voice_fill_keeps_quiet_voice_audible(void)
+{
+    make_wav(s_path_mono, 1, 22050, 1, 16, 8, false);
+    voice_state_t st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 19));
+    s_volume = 5;
+    int32_t mix[1] = { 0 };
+    (void)voice_fill(&st, mix, 1);
+    s_volume = 100;
+    TEST_ASSERT_EQUAL_INT32(9, mix[0]); /* 1000 * 0.19 * 0.05 */
     voice_close(&st);
 }
 
@@ -672,14 +692,14 @@ static void test_validate_wav_short_and_empty(void)
     FILE *f = fopen(s_path_bad, "wb");
     fwrite("RIFF", 1, 4, f); /* shorter than the RIFF header */
     fclose(f);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
 
     f = fopen(s_path_bad, "wb");
     fwrite("RIFF", 1, 4, f);
     put_u32(f, 4);
     fwrite("WAVE", 1, 4, f); /* valid header, no chunks */
     fclose(f);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
 }
 
 /* Write a WAV whose fmt chunk is 18 bytes (extended), with a data chunk. */
@@ -709,7 +729,7 @@ static void make_wav_ext_fmt(const char *path, uint16_t channels, size_t frames)
 static void test_validate_wav_extended_fmt(void)
 {
     make_wav_ext_fmt(s_path_bad, 1, 8);
-    TEST_ASSERT_EQUAL(ESP_OK, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_bad));
 }
 
 static void test_voice_start_reopens_and_skips_chunks(void)
@@ -807,7 +827,7 @@ static void test_voice_start_truncated_data(void)
     TEST_ASSERT_EQUAL(ESP_FAIL, voice_start(&st, s_path_bad, false, 100));
 }
 
-static void test_voice_fill_negative_clip(void)
+static void test_voice_fill_keeps_true_negative_sum(void)
 {
     make_wav(s_path_mono, 1, 22050, 1, 16, 8, false);
     voice_state_t st;
@@ -817,9 +837,9 @@ static void test_voice_fill_negative_clip(void)
     st.s_next = -30000;
     st.volume = 100;
     s_volume = 100;
-    int16_t mix[1] = { -30000 };
+    int32_t mix[1] = { -30000 };
     (void)voice_fill(&st, mix, 1);
-    TEST_ASSERT_EQUAL_INT16(-32768, mix[0]);
+    TEST_ASSERT_EQUAL_INT32(-60000, mix[0]);
     voice_close(&st);
 }
 
@@ -829,7 +849,7 @@ static void test_voice_fill_ends_midway(void)
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
-    int16_t mix[64] = { 0 };
+    int32_t mix[64] = { 0 };
     int produced = voice_fill(&st, mix, 64);
     TEST_ASSERT_FALSE(st.active);
     TEST_ASSERT_TRUE(produced > 0 && produced < 64);
@@ -937,7 +957,7 @@ static void make_wav_odd_chunk(const char *path)
 static void test_wav_odd_chunk_padding(void)
 {
     make_wav_odd_chunk(s_path_bad);
-    TEST_ASSERT_EQUAL(ESP_OK, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_bad));
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_bad, false, 100));
@@ -955,7 +975,7 @@ static void test_wav_oversized_chunk_rejected(void)
     fwrite("JUNK", 1, 4, f);
     put_u32(f, 0xFFFFFFFFu);
     fclose(f);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_FAIL, voice_start(&st, s_path_bad, false, 100));
@@ -982,7 +1002,7 @@ static void test_voice_fill_eof_closes_file(void)
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
     TEST_ASSERT_NOT_NULL(st.f);
-    int16_t mix[64];
+    int32_t mix[64];
     memset(mix, 0, sizeof(mix));
     (void)voice_fill(&st, mix, 64);
     TEST_ASSERT_FALSE(st.active);
@@ -1005,7 +1025,7 @@ static void test_wav_oversized_fmt_chunk_rejected(void)
     put_u16(f, 2);
     put_u16(f, 16);
     fclose(f);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_FAIL, voice_start(&st, s_path_bad, false, 100));
@@ -1041,7 +1061,7 @@ static void test_voice_fill_counts_position(void)
     voice_state_t st;
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
-    int16_t mix[10] = { 0 };
+    int32_t mix[10] = { 0 };
     (void)voice_fill(&st, mix, 10);
     TEST_ASSERT_EQUAL_UINT32(10, st.played);
     voice_close(&st);
@@ -1082,7 +1102,7 @@ static void test_adpcm_wav_inspect_and_play(void)
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_bad, false, 100));
     TEST_ASSERT_TRUE(st.adpcm);
     TEST_ASSERT_EQUAL_UINT32(IMA_ADPCM_SAMPLES_PER_BLOCK, st.samples_total);
-    int16_t mix[16] = { 0 };
+    int32_t mix[16] = { 0 };
     (void)voice_fill(&st, mix, 16);
     TEST_ASSERT_EQUAL_UINT32(16, st.played);
     voice_close(&st);
@@ -1111,7 +1131,7 @@ static void test_voice_fade_in_ramps(void)
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
     TEST_ASSERT_EQUAL_UINT16(0, st.env);
 
-    int16_t mix[512];
+    int32_t mix[512];
     memset(mix, 0, sizeof(mix));
     (void)voice_fill(&st, mix, 512);
     TEST_ASSERT_TRUE(mix[0] < 10);        /* first samples are faded in */
@@ -1128,7 +1148,7 @@ static void test_voice_fade_out_on_stop(void)
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
 
-    int16_t mix[512];
+    int32_t mix[512];
     memset(mix, 0, sizeof(mix));
     (void)voice_fill(&st, mix, 512); /* reach full envelope */
     TEST_ASSERT_EQUAL_UINT16(AUDIO_ENV_ONE, st.env);
@@ -1148,7 +1168,7 @@ static void test_voice_fade_step_clamped(void)
     memset(&st, 0, sizeof(st));
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, false, 100));
 
-    int16_t mix[1] = { 0 };
+    int32_t mix[1] = { 0 };
     (void)voice_fill(&st, mix, 1);
     TEST_ASSERT_EQUAL_UINT16(1, st.env);
     voice_close(&st);
@@ -1248,7 +1268,6 @@ static void test_inhibit_confirmed_quiescence(void)
     TEST_ASSERT_EQUAL(ESP_OK, audio_set_inhibited(true));
     TEST_ASSERT_FALSE(audio_is_quiescent());
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, audio_voice_play(0, s_path_mono, false, 100));
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, audio_validate_wav(s_path_mono));
     TEST_ASSERT_EQUAL(ESP_OK, audio_inspect_wav(s_path_mono));
     audio_voice_handle_t handle = { 0 };
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, audio_voice_alloc_owned(&handle));
@@ -1266,7 +1285,6 @@ static void test_inhibit_confirmed_quiescence(void)
     TEST_ASSERT_FALSE(audio_is_quiescent());
     s_validate_work = 0;
     s_storage_blocked = true;
-    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, audio_validate_wav(s_path_mono));
     TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, audio_inspect_wav(s_path_mono));
     TEST_ASSERT_EQUAL(0, s_validate_work);
     TEST_ASSERT_EQUAL(0, s_storage_leases);
@@ -1317,7 +1335,7 @@ static void test_resampler_accelerated_index_wrap(void)
     TEST_ASSERT_EQUAL(ESP_OK, voice_start(&st, s_path_mono, true, 100));
     st.cur_idx = UINT32_MAX;
     st.pos = 0.25;
-    int16_t mix[8] = {0};
+    int32_t mix[8] = {0};
     TEST_ASSERT_EQUAL(8, voice_fill(&st, mix, 8));
     TEST_ASSERT_TRUE(st.active);
     TEST_ASSERT_TRUE(st.pos >= 0 && st.pos < 1);
@@ -1340,7 +1358,7 @@ static void test_wav_malformed_corpus_common_parser(void)
         fseek(f, cases[i].offset, SEEK_SET);
         put_u32(f, cases[i].value);
         fclose(f);
-        TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+        TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
         voice_state_t st = {0};
         TEST_ASSERT_EQUAL(ESP_FAIL, voice_start(&st, s_path_bad, false, 100));
         TEST_ASSERT_NULL(st.f);
@@ -1467,14 +1485,14 @@ static void test_wav_rejects_data_before_fmt(void)
 {
     voice_state_t st = {0};
     make_wav_data_first(s_path_bad, true);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
     TEST_ASSERT_EQUAL(ESP_FAIL, voice_start(&st, s_path_bad, false, 100));
     TEST_ASSERT_NULL(st.f);
     TEST_ASSERT_EQUAL(0, s_storage_leases);
 
     /* A data-only file must be rejected before the parser touches fmt fields. */
     make_wav_data_first(s_path_bad, false);
-    TEST_ASSERT_EQUAL(ESP_FAIL, audio_validate_wav(s_path_bad));
+    TEST_ASSERT_EQUAL(ESP_FAIL, audio_inspect_wav(s_path_bad));
     FILE *f = fopen(s_path_bad, "rb");
     TEST_ASSERT_NOT_NULL(f);
     wav_info_t info;
@@ -1548,6 +1566,27 @@ static void test_ima_adpcm_decode_block(void)
     TEST_ASSERT_EQUAL_INT(-1, ima_adpcm_decode_block(NULL, 6, out, 8));
 }
 
+/* ---- audit 2026-12-24 regressions ---- */
+
+/* 30000 + 30000 - 20000 = 40000: the block limiter must scale the true sum to
+ * full scale. Saturating after every voice yields 12767 instead. */
+static void test_mixer_limits_true_sum_of_voices(void)
+{
+    const char *paths[3] = { s_path_mono, s_path_stereo, s_path_bad };
+    const int16_t level[3] = { 30000, 30000, -20000 };
+    for (int v = 0; v < 3; ++v) {
+        make_wav_const(paths[v], 22050, 5000, level[v]);
+        s_busy[v] = true;
+        strncpy(s_voice[v].req_path, paths[v], sizeof(s_voice[v].req_path) - 1);
+        s_voice[v].req_play = true;
+        s_voice[v].req_loop = false;
+        s_voice[v].req_volume = 100;
+    }
+    s_mix_iter_cap = 1;
+    mixer_task(NULL);
+    TEST_ASSERT_INT_WITHIN(64, 32767, s_i2s_last_sample);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1565,8 +1604,9 @@ int main(void)
     RUN_TEST(test_voice_start_rejects_unusable);
     RUN_TEST(test_voice_next_sample_downmix);
     RUN_TEST(test_voice_fill_passes_samples);
-    RUN_TEST(test_voice_fill_clips);
+    RUN_TEST(test_voice_fill_keeps_true_sum);
     RUN_TEST(test_voice_fill_applies_volume);
+    RUN_TEST(test_voice_fill_keeps_quiet_voice_audible);
     RUN_TEST(test_voice_play_stop_requests);
     RUN_TEST(test_volume_clamp_and_playing);
     RUN_TEST(test_audio_init_error_paths);
@@ -1578,7 +1618,7 @@ int main(void)
     RUN_TEST(test_voice_start_bad_riff);
     RUN_TEST(test_voice_start_extended_fmt);
     RUN_TEST(test_voice_start_truncated_data);
-    RUN_TEST(test_voice_fill_negative_clip);
+    RUN_TEST(test_voice_fill_keeps_true_negative_sum);
     RUN_TEST(test_voice_fill_ends_midway);
     RUN_TEST(test_mixer_task_processes_requests);
     RUN_TEST(test_mixer_task_releases_voice_on_failure);
@@ -1608,5 +1648,6 @@ int main(void)
     RUN_TEST(test_generation_scoped_completion_and_rate);
     RUN_TEST(test_async_failure_is_not_successful_eof);
     RUN_TEST(test_reserved_generation_release_stops_only_current_owner);
+    RUN_TEST(test_mixer_limits_true_sum_of_voices);
     return UNITY_END();
 }

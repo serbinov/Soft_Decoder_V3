@@ -148,7 +148,10 @@ static bool sgr_condition(sg_runner_t *r, sg_channel_t *ch, unsigned idx, uint8_
     int32_t lo = c->has_min ? c->min : 0, hi = c->has_max ? c->max : 255;
     if (c->type == SG_SPEED && ch->speed_match[idx]) {
         lo -= r->graph->hysteresis; hi += r->graph->hysteresis;
-    } else if (c->type == SG_SPEED) {
+    } else if (c->type == SG_SPEED && r->graph->states[ch->state].file[0] != '\0') {
+        /* Leaving a sounding state needs the extra margin. A silent state takes
+         * the plain range: it links adjacent speed bands, and a margin on both
+         * sides of their border would leave a steady speed there without sound. */
         if (c->has_min && lo > 0) { lo += r->graph->hysteresis; }
         if (c->has_max && hi < 255) { hi -= r->graph->hysteresis; }
         if (lo > 255) { lo = 255; } if (hi < 0) { hi = 0; }

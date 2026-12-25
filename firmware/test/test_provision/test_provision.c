@@ -62,9 +62,20 @@ static int mock_prov_close(FILE *f);
 
 #define esp_ota_set_boot_partition sdk_set_boot_partition
 #define uart_set_baudrate sdk_uart_set_baudrate
+#define esp_ota_begin sdk_ota_begin
 #include "../../test_libs/teststubs/stubs.c"
 #undef esp_ota_set_boot_partition
 #undef uart_set_baudrate
+#undef esp_ota_begin
+
+/* Install marker as seen while firmware is being received: this is what the
+ * next boot finds if power is cut at that moment. */
+static bool g_marker_during_fw;
+esp_err_t esp_ota_begin(const esp_partition_t *partition, size_t size, esp_ota_handle_t *handle)
+{
+    g_marker_during_fw = install_marker_get();
+    return sdk_ota_begin(partition, size, handle);
+}
 
 static size_t mock_prov_fwrite(const void *p, size_t sz, size_t n, FILE *f)
 {
@@ -105,6 +116,10 @@ static esp_err_t g_storage_erase_err = ESP_OK;
 static int g_storage_erase_calls;
 static int g_tracks_save_calls;
 static int g_cv_write_calls;
+static esp_err_t g_cv_write_err;
+/* Opt-in model of the real file system: formatting drops the audio directory
+ * and the track manifest cannot be saved without it. */
+static bool g_model_audio_dir;
 static int g_web_busy;
 static bool tx_has(const char *s);
 static esp_err_t g_adc_err, g_maintenance_err, g_wav_err, g_tracks_save_err;
@@ -116,6 +131,7 @@ static bool g_web_exclusive;
 static bool g_web_ready = true;
 static int g_storage_maint_depth;
 static uint64_t g_free_bytes = 8U * 1024U * 1024U;
+static uint64_t g_total_bytes = 8U * 1024U * 1024U;
 static esp_err_t g_free_err = ESP_OK;
 static esp_err_t g_motor_speed_err = ESP_OK;
 static esp_err_t g_motor_inhibit_err = ESP_OK;
@@ -178,14 +194,25 @@ esp_err_t storage_get_free_bytes(uint64_t *out_free_bytes)
     return ESP_OK;
 }
 
+esp_err_t storage_get_total_bytes(uint64_t *out_total_bytes)
+{
+    if (g_free_err != ESP_OK) {
+        return g_free_err;
+    }
+    *out_total_bytes = g_total_bytes;
+    return ESP_OK;
+}
+
+static bool g_unmountable; /* blank or damaged external flash */
+
 bool storage_is_mounted(void)
 {
-    return true;
+    return !g_unmountable;
 }
 
 esp_err_t storage_mount(void)
 {
-    return ESP_OK;
+    return g_unmountable ? ESP_FAIL : ESP_OK;
 }
 
 bool web_actuation_ready(void)
@@ -354,7 +381,7 @@ esp_err_t settings_cv_write(uint16_t idx, uint8_t val)
     (void)idx;
     (void)val;
     g_cv_write_calls++;
-    return ESP_OK;
+    return g_cv_write_err;
 }
 
 esp_err_t settings_cv_commit(void)
@@ -375,6 +402,12 @@ esp_err_t settings_tracks_save(const settings_track_t *tracks, size_t count)
     g_tracks_save_calls++;
     TEST_ASSERT_FALSE(g_fs_closed);
     TEST_ASSERT_EQUAL_INT(0, g_boot_calls);
+    if (g_model_audio_dir) {
+        FILE *f = fopen(PROV_AUDIO_DIR "/tracks.txt.tmp", "wb");
+        if (f == NULL) { return ESP_ERR_NOT_FOUND; }
+        fclose(f);
+        remove(PROV_AUDIO_DIR "/tracks.txt.tmp");
+    }
     return g_tracks_save_err;
 }
 
@@ -382,7 +415,15 @@ esp_err_t storage_format(void)
 {
     TEST_ASSERT_EQUAL_INT(1, g_storage_maint_depth);
     TEST_ASSERT_TRUE(g_fs_closed);
+    /* A power cut from here on must be recoverable at the next boot. */
+    TEST_ASSERT_TRUE(install_marker_get());
     g_storage_format_calls++;
+    if (g_model_audio_dir && g_storage_format_err == ESP_OK) {
+        /* A format also drops whatever this session has staged. */
+        (void)remove(PROV_STAGE_DIR "/slot1.wav");
+        (void)RMDIR(PROV_STAGE_DIR);
+        TEST_ASSERT_EQUAL_INT(0, RMDIR(PROV_AUDIO_DIR));
+    }
     return g_storage_format_err;
 }
 
@@ -390,6 +431,7 @@ esp_err_t storage_erase_chip(storage_progress_cb_t progress)
 {
     TEST_ASSERT_EQUAL_INT(1, g_storage_maint_depth);
     TEST_ASSERT_TRUE(g_fs_closed);
+    TEST_ASSERT_TRUE(install_marker_get());
     ++g_storage_erase_calls;
     if (progress != NULL) {
         progress(1U * 1024U * 1024U, 2U * 1024U * 1024U);
@@ -535,6 +577,8 @@ void setUp(void)
     g_storage_erase_calls = 0;
     g_tracks_save_calls = 0;
     g_cv_write_calls = 0;
+    g_cv_write_err = ESP_OK;
+    g_model_audio_dir = false;
     g_adc_err = g_maintenance_err = g_wav_err = g_tracks_save_err = ESP_OK;
     g_maintenance_depth = g_maintenance_begin_calls = g_maintenance_end_calls = 0;
     g_fs_release_calls = g_boot_calls = g_validate_calls = 0;
@@ -569,6 +613,7 @@ void setUp(void)
     g_web_ready = true;
     g_storage_maint_depth = 0;
     g_free_bytes = 8U * 1024U * 1024U;
+    g_total_bytes = 8U * 1024U * 1024U;
     g_free_err = ESP_OK;
     g_motor_speed_err = ESP_OK;
     g_motor_inhibit_err = ESP_OK;
@@ -602,6 +647,7 @@ void tearDown(void)
     TEST_ASSERT_FALSE(g_fs_closed);
     TEST_ASSERT_EQUAL_UINT32(115200, g_baud);
     remove(PROV_AUDIO_DIR "/slot1.wav");
+    remove(PROV_AUDIO_DIR "/slot2.wav");
     remove(PROV_AUDIO_DIR "/slot99.wav");
     remove(PROV_AUDIO_DIR "/test.wav");
     (void)RMDIR(PROV_AUDIO_DIR ".prov_stage");
@@ -999,6 +1045,18 @@ static void test_provision_run_wipe(void)
     TEST_ASSERT_EQUAL_INT(1, mock_esp_restart_calls);
 }
 
+/* The wipe is what repairs a chip that cannot be mounted. */
+static void test_provision_wipe_on_blank_flash(void)
+{
+    g_unmountable = true;
+    feed("PROV-CONFIRM\nWIPE\nDONE\n");
+    bool done = provision_run();
+    g_unmountable = false;
+    TEST_ASSERT_TRUE(done);
+    TEST_ASSERT_TRUE(tx_has("WIPE-OK"));
+    TEST_ASSERT_EQUAL_INT(1, g_storage_format_calls);
+}
+
 static void test_provision_run_wipe_failure(void)
 {
     g_storage_format_err = ESP_FAIL;
@@ -1184,6 +1242,28 @@ static void test_provision_hil_act_commands(void)
 
     run_hil_act_console("HIL-NONSENSE");
     TEST_ASSERT_TRUE(tx_has("HIL-ERR"));
+}
+
+/* 256 must not wrap to channel 0, nor 65836 ms to 300 ms. */
+static void test_provision_hil_arguments_do_not_wrap(void)
+{
+    mock_uart_reset();
+    g_act_aux_err = g_act_sound_err = ESP_OK;
+    run_hil_act_console("HIL-AUX 256 300");
+    TEST_ASSERT_TRUE(tx_has("HIL-AUX-ERR 256"));
+    run_hil_act_console("HIL-AUX 1 65836");
+    TEST_ASSERT_TRUE(tx_has("HIL-AUX-ERR 1"));
+    run_hil_act_console("HIL-FN 256 1");
+    TEST_ASSERT_TRUE(tx_has("HIL-FN-ERR 256"));
+    run_hil_act_console("HIL-SOUND 257 300");
+    TEST_ASSERT_TRUE(tx_has("HIL-SOUND-ERR 257 bad-arg"));
+    run_hil_act_console("HIL-MOTOR 10 65836");
+    TEST_ASSERT_TRUE(tx_has("HIL-MOTOR-ERR 10"));
+    run_hil_act_console("HIL-AUX-SWEEP 65636");
+    TEST_ASSERT_TRUE(tx_has("HIL-AUX-SWEEP-ERR"));
+    run_hil_act_console("HIL-FN-SWEEP 65636");
+    TEST_ASSERT_TRUE(tx_has("HIL-FN-SWEEP-ERR"));
+    TEST_ASSERT_FALSE(tx_has("-OK"));
 }
 
 static void test_provision_hil_act_errors(void)
@@ -1514,7 +1594,7 @@ static void test_provision_pack_failure_leaves_no_library(void)
 
 static void test_provision_space_preflight_rejects_before_format(void)
 {
-    g_free_bytes = 1024; /* less than the reserve, let alone the payload */
+    g_total_bytes = 1024; /* less than the reserve, let alone the payload */
     feed("PROV-CONFIRM\nPUT 1 4 x\nABCD\nDONE\n");
     TEST_ASSERT_FALSE(provision_run());
     TEST_ASSERT_TRUE(tx_has("PROV-ERR space"));
@@ -1673,6 +1753,109 @@ static void test_bemf_adc_checked_error_is_not_zero_success(void)
     TEST_ASSERT_FALSE(tx_has("BEMF-ADC 1 2 3"));
 }
 
+/* ---- audit 2026-12-24 regressions ---- */
+
+/* Formatting removes the audio directory, and the real settings_tracks_save()
+ * then fails to create its manifest there. */
+static void test_wipe_then_done_succeeds_on_real_storage(void)
+{
+    g_model_audio_dir = true;
+    feed("PROV-CONFIRM\nWIPE\nDONE\n");
+    TEST_ASSERT_TRUE(provision_run());
+    TEST_ASSERT_TRUE(tx_has("WIPE-OK"));
+    TEST_ASSERT_TRUE(tx_has("DONE-OK"));
+    TEST_ASSERT_FALSE(install_marker_get());
+}
+
+static void test_marker_recovery_does_not_reformat_every_boot(void)
+{
+    g_model_audio_dir = true;
+    TEST_ASSERT_EQUAL(ESP_OK, install_marker_set(1));
+    TEST_ASSERT_FALSE(provision_try());
+    TEST_ASSERT_FALSE(install_marker_get());
+    (void)MKDIR(PROV_AUDIO_DIR); /* app_main: ensure_audio_dir() */
+    TEST_ASSERT_FALSE(provision_try()); /* second boot */
+    TEST_ASSERT_EQUAL_INT(1, g_storage_format_calls);
+}
+
+static void test_confirm_without_changes_keeps_library(void)
+{
+    feed("PROV-CONFIRM\n"); /* host disappears before any destructive command */
+    TEST_ASSERT_FALSE(provision_run());
+    TEST_ASSERT_EQUAL_INT(0, g_storage_format_calls);
+    TEST_ASSERT_FALSE(provision_try()); /* next boot */
+    TEST_ASSERT_EQUAL_INT(0, g_storage_format_calls);
+}
+
+static void test_power_cut_during_fw_only_update_keeps_library(void)
+{
+    g_marker_during_fw = false;
+    feed("PROV-CONFIRM\nFW 4\nABCD\nDONE\n");
+    TEST_ASSERT_TRUE(provision_run());
+    TEST_ASSERT_TRUE(tx_has("FW-DONE"));
+    TEST_ASSERT_EQUAL_INT(0, g_storage_format_calls);
+    TEST_ASSERT_FALSE(g_marker_during_fw);
+}
+
+/* Without a stored marker an interrupted wipe could not be recovered, so the
+ * destructive step must not start at all. */
+static void test_nothing_is_erased_when_marker_cannot_be_saved(void)
+{
+    const char *session[] = {
+        "PROV-CONFIRM\nWIPE\n", "PROV-CONFIRM\nWIPECHIP\n", "PROV-CONFIRM\nPUT 1 4 x\nABCD",
+    };
+    for (size_t i = 0; i < sizeof(session) / sizeof(session[0]); ++i) {
+        mock_uart_reset();
+        mock_nvs_set_err = ESP_FAIL;
+        feed(session[i]);
+        TEST_ASSERT_FALSE(provision_run());
+        mock_nvs_set_err = 0;
+        TEST_ASSERT_TRUE(tx_has("ERR"));
+        TEST_ASSERT_EQUAL_INT(0, g_storage_format_calls);
+        TEST_ASSERT_EQUAL_INT(0, g_storage_erase_calls);
+    }
+}
+
+static void test_cvset_reports_write_failure(void)
+{
+    g_cv_write_err = ESP_ERR_TIMEOUT;
+    tx_reset();
+    handle_bemf_cmd("BEMF-CVSET 63 100");
+    TEST_ASSERT_FALSE(tx_has("CVSET-OK"));
+    TEST_ASSERT_TRUE(tx_has("CVSET-ERR"));
+}
+
+/* The install formats the volume first, so the old library takes no room. */
+static void test_full_library_can_be_replaced(void)
+{
+    g_free_bytes = 0;
+    feed("PROV-CONFIRM\nPUT 1 4 x\nABCD\nDONE\n");
+    TEST_ASSERT_TRUE(provision_run());
+    TEST_ASSERT_TRUE(tx_has("DONE-OK"));
+    TEST_ASSERT_FALSE(tx_has("PROV-ERR space"));
+}
+
+static void test_wipe_then_put_in_one_session(void)
+{
+    g_model_audio_dir = true;
+    feed("PROV-CONFIRM\nWIPE\nPUT 1 4 x\nABCD\nPUT 2 4 y\nABCD\nDONE\n");
+    TEST_ASSERT_TRUE(provision_run());
+    TEST_ASSERT_TRUE(tx_has("DONE-OK"));
+    TEST_ASSERT_EQUAL_INT(1, g_storage_format_calls);
+    TEST_ASSERT_FALSE(install_marker_get());
+}
+
+/* A wipe drops what the session staged before it, including the same slot. */
+static void test_put_wipe_put_same_slot(void)
+{
+    g_model_audio_dir = true;
+    feed("PROV-CONFIRM\nPUT 1 4 x\nABCD\nWIPE\nPUT 1 4 y\nABCD\nDONE\n");
+    TEST_ASSERT_TRUE(provision_run());
+    TEST_ASSERT_TRUE(tx_has("DONE-OK"));
+    TEST_ASSERT_FALSE(tx_has("PROV-ERR duplicate"));
+    TEST_ASSERT_EQUAL_INT(2, g_storage_format_calls);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1696,6 +1879,7 @@ int main(void)
     RUN_TEST(test_provision_run_fw_path);
     RUN_TEST(test_provision_run_wipe);
     RUN_TEST(test_provision_run_wipe_failure);
+    RUN_TEST(test_provision_wipe_on_blank_flash);
     RUN_TEST(test_provision_run_wipechip);
     RUN_TEST(test_provision_run_wipechip_failure);
     RUN_TEST(test_provision_try_paths);
@@ -1707,6 +1891,7 @@ int main(void)
     RUN_TEST(test_provision_listener_hil_cmd);
     RUN_TEST(test_provision_hil_act_commands);
     RUN_TEST(test_provision_hil_act_errors);
+    RUN_TEST(test_provision_hil_arguments_do_not_wrap);
     RUN_TEST(test_read_helpers_usbjtag_paths);
     RUN_TEST(test_uart_driver_install_failure_logged);
     RUN_TEST(test_get_clear_prov_flag_errors);
@@ -1733,5 +1918,14 @@ int main(void)
     RUN_TEST(test_provision_done_selects_boot_once_after_valid_metadata);
     RUN_TEST(test_provision_done_boot_selection_failure_cleans_up);
     RUN_TEST(test_bemf_adc_checked_error_is_not_zero_success);
+    RUN_TEST(test_wipe_then_done_succeeds_on_real_storage);
+    RUN_TEST(test_marker_recovery_does_not_reformat_every_boot);
+    RUN_TEST(test_confirm_without_changes_keeps_library);
+    RUN_TEST(test_power_cut_during_fw_only_update_keeps_library);
+    RUN_TEST(test_nothing_is_erased_when_marker_cannot_be_saved);
+    RUN_TEST(test_cvset_reports_write_failure);
+    RUN_TEST(test_full_library_can_be_replaced);
+    RUN_TEST(test_wipe_then_put_in_one_session);
+    RUN_TEST(test_put_wipe_put_same_slot);
     return UNITY_END();
 }

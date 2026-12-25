@@ -30,6 +30,20 @@ static BaseType_t test_task_create(void (*task)(void *), const char *name, uint3
                                    void *arg, UBaseType_t priority, TaskHandle_t *handle);
 static SemaphoreHandle_t test_mutex_create(void);
 
+/* Track critical-section nesting so that settings stubs can detect flash
+ * writes made with interrupts disabled (deadlock / interrupt WDT on target). */
+static int g_critical_depth;
+static unsigned g_nvs_writes, g_nvs_in_critical;
+static void note_nvs_write(void)
+{
+    ++g_nvs_writes;
+    if (g_critical_depth > 0) ++g_nvs_in_critical;
+}
+#undef portENTER_CRITICAL
+#undef portEXIT_CRITICAL
+#define portENTER_CRITICAL(mux) do { (void)(mux); ++g_critical_depth; } while (0)
+#define portEXIT_CRITICAL(mux)  do { (void)(mux); --g_critical_depth; } while (0)
+
 #define static
 #define adc_oneshot_read test_adc_read
 #define esp_rom_delay_us test_coast_delay
@@ -171,6 +185,7 @@ esp_err_t settings_bemf_cal_load(settings_bemf_cal_t *cal)
 
 esp_err_t settings_bemf_cal_save(const settings_bemf_cal_t *cal)
 {
+    note_nvs_write();
     if (cal == NULL) return ESP_ERR_INVALID_ARG;
     if (g_save_error != ESP_OK) return g_save_error;
     g_cal = *cal;
@@ -223,6 +238,7 @@ esp_err_t settings_bemf_duty_load(settings_bemf_duty_t *cal)
 
 esp_err_t settings_bemf_duty_save(const settings_bemf_duty_t *cal)
 {
+    note_nvs_write();
     if (!settings_bemf_duty_validate(cal)) return ESP_ERR_INVALID_ARG;
     g_bemf_duty = *cal;
     g_bemf_duty_valid = true;
@@ -246,6 +262,7 @@ esp_err_t settings_bemf_use_load(bool *out)
 
 esp_err_t settings_bemf_use_save(bool enabled)
 {
+    note_nvs_write();
     if (g_bemf_use_save_error != ESP_OK) return g_bemf_use_save_error;
     g_bemf_use = enabled;
     return ESP_OK;
@@ -260,6 +277,7 @@ esp_err_t settings_bemf_window_load(uint16_t *out_us)
 
 esp_err_t settings_bemf_window_save(uint16_t us)
 {
+    note_nvs_write();
     if (us < SETTINGS_BEMF_WINDOW_MIN_US || us > SETTINGS_BEMF_WINDOW_MAX_US) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -570,6 +588,8 @@ static void nudge_clock_forward(TickType_t ticks)
 
 void setUp(void)
 {
+    g_critical_depth = 0;
+    g_nvs_writes = g_nvs_in_critical = 0;
     g_adc_hook = NULL;
     g_delay_hook = refresh_rail;
     g_create_hook = NULL;
@@ -658,6 +678,36 @@ static void test_speed_duty_table_branch(void)
     TEST_ASSERT_EQUAL_UINT32((uint32_t)g_cv[94] * 4U, speed_duty(126));
 }
 
+/* Step s of the 28-step mode (notch s * 126 / 28) uses exactly CV(66 + s). */
+static void test_speed_table_steps_match_their_cvs(void)
+{
+    g_cv[29] = 0x12U;
+    for (uint8_t i = 0; i < 28U; ++i) g_cv[67U + i] = (uint8_t)(20U + i * 7U);
+    for (uint8_t step = 1U; step <= 28U; ++step) {
+        TEST_ASSERT_EQUAL_UINT32((uint32_t)g_cv[66U + step] * 4U,
+                                 speed_duty((uint8_t)(step * 126U / 28U)));
+    }
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)g_cv[67] * 4U, speed_duty(1));
+    uint32_t previous = 0;
+    for (uint8_t speed = 1U; speed <= 126U; ++speed) {
+        TEST_ASSERT_TRUE(speed_duty(speed) >= previous);
+        previous = speed_duty(speed);
+    }
+}
+
+/* S-9.2.2: 1 means "not used" for CV5 and CV6, like 0. */
+static void test_cv5_cv6_one_is_not_used(void)
+{
+    g_cv[5] = 0;
+    g_cv[6] = 0;
+    uint32_t mid = speed_duty(63), high = speed_duty(126);
+    g_cv[5] = 1;
+    g_cv[6] = 1;
+    TEST_ASSERT_EQUAL_UINT32(mid, speed_duty(63));
+    TEST_ASSERT_EQUAL_UINT32(high, speed_duty(126));
+    TEST_ASSERT_EQUAL_UINT32(LEDC_MAX, high);
+}
+
 static void test_speed_duty_table_non_monotonic_no_wrap(void)
 {
     g_cv[29] = 0x12U;
@@ -680,6 +730,29 @@ static void test_boot_safe_drives_both_inputs_low(void)
     mock_gpio_set_level_count = 0;
     motor_boot_safe();
     TEST_ASSERT_TRUE(mock_gpio_set_level_count >= 2);
+}
+
+static void test_estop_latch_blocks_motion_until_released(void)
+{
+    TEST_ASSERT_FALSE(motor_estop_latched());
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(60, true));
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, true));
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    uint8_t target = 99;
+    motor_get_status(&target, NULL);
+    TEST_ASSERT_EQUAL_UINT8(0, target);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, motor_set_speed(20, true));
+    /* Internal stops, e.g. the dead-man, must not release it. */
+    (void)motor_set_speed(0, true);
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    /* Neither do the other owners. */
+    (void)motor_set_inhibited(true);
+    (void)motor_set_inhibited(false);
+    (void)motor_set_inhibit_reason(MOTOR_INHIBIT_SAFETY, false);
+    TEST_ASSERT_TRUE(motor_estop_latched());
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, false));
+    TEST_ASSERT_FALSE(motor_is_inhibited());
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(20, true));
 }
 
 static void test_inhibit_owners_are_independent(void)
@@ -1002,6 +1075,52 @@ static void test_auto_calibration_pwm_sweep(void)
     TEST_ASSERT_TRUE(info.count >= 2U);
 }
 
+/* CV5, CV6 and CV94 limit the drive, not the measured curve. */
+static settings_bemf_duty_t calibrate_now(void)
+{
+    s_cal_task = NULL; /* the mock ran the previous task inside xTaskCreate() */
+    motor_tick();
+    motor_set_rail_voltage_mv(2500);
+    g_adc_hook = sweep_bemf_adc;
+    g_delay_hook = sweep_rail_refresh;
+    g_create_hook = run_task_now;
+    start_calibration_and_run();
+    g_create_hook = NULL;
+    g_delay_hook = NULL;
+    motor_bemf_cal_info_t info;
+    motor_bemf_cal_info(&info);
+    TEST_ASSERT_EQUAL(MOTOR_BEMF_CAL_SUCCEEDED, info.result);
+    return s_cal_duty_last;
+}
+
+static void test_calibration_does_not_depend_on_speed_limits(void)
+{
+    settings_bemf_duty_t full = calibrate_now();
+    g_cv[5] = 100;
+    g_cv[6] = 50;
+    settings_bemf_duty_t limited = calibrate_now();
+    TEST_ASSERT_EQUAL_MEMORY(&full, &limited, sizeof(full));
+    g_cv[5] = 255;
+    g_cv[6] = 128;
+
+    /* Nor does a 28-point table. */
+    g_cv[29] |= 0x10U;
+    for (uint8_t i = 0; i < 28U; ++i) g_cv[67U + i] = (uint8_t)(30U + i * 90U / 27U);
+    settings_bemf_duty_t table = calibrate_now();
+    TEST_ASSERT_EQUAL_MEMORY(&full, &table, sizeof(full));
+
+    /* After the calibration the table still drives what it asks for, and the
+     * PID target is the BEMF measured at that duty. */
+    cal_duty_reload();
+    TEST_ASSERT_TRUE(s_bemf_duty_valid);
+    for (uint8_t speed = 4U; speed <= 126U; ++speed) {
+        uint32_t asked = speed_duty(speed);
+        TEST_ASSERT_UINT32_WITHIN(1U, asked,
+            calibrated_duty_locked(speed, speed_duty(126U), 128U, (int32_t)asked));
+        TEST_ASSERT_TRUE(s_bemf_target_scale <= 1.001f);
+    }
+}
+
 static void test_auto_sweep_without_signal_fails(void)
 {
     motor_set_rail_voltage_mv(2500);
@@ -1176,6 +1295,22 @@ static void test_bemf_check_spin_polarity(void)
     TEST_ASSERT_TRUE(out.polarity_ok);
 }
 
+/* The check ends in reverse, so a forward drive right after it waits. */
+static void test_drive_after_bemf_check_waits(void)
+{
+    g_check_reads = 0;
+    g_adc_hook = check_bemf_adc;
+    motor_bemf_check_t out;
+    TEST_ASSERT_EQUAL(ESP_OK, motor_bemf_check(&out, true));
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(100, true));
+    for (unsigned i = 0; i <= MOTOR_REVERSE_DEAD_TICKS; ++i) {
+        motor_tick();
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    }
+    motor_tick();
+    TEST_ASSERT_TRUE(mock_ledc_duty[LEDC_CHANNEL_0] > 0U);
+}
+
 static void test_bemf_check_inhibited(void)
 {
     motor_set_inhibited(true);
@@ -1246,7 +1381,7 @@ static void test_motor_task_runs_one_iteration(void)
 static void test_motor_stop_helper(void)
 {
     tick_speed(20, true, 1);
-    motor_stop();
+    (void)motor_set_speed(0, true);
     motor_tick();
     uint8_t applied = 255;
     motor_get_applied_speed(&applied, NULL);
@@ -1264,6 +1399,65 @@ static void test_consist_accel_decel_offsets(void)
     uint8_t applied = 0;
     motor_get_applied_speed(&applied, NULL);
     TEST_ASSERT_TRUE(applied < 30U);
+}
+
+/* S-9.2.2: bit 7 of CV23/CV24 is a sign. */
+static void test_consist_rate_is_signed(void)
+{
+    TEST_ASSERT_EQUAL_UINT8(5, consist_rate(10, 0x85));
+    TEST_ASSERT_EQUAL_UINT8(15, consist_rate(10, 5));
+    TEST_ASSERT_EQUAL_UINT8(0, consist_rate(3, 0x85));
+    TEST_ASSERT_EQUAL_UINT8(255, consist_rate(200, 0x7F));
+    g_cv[19] = 1;
+    g_cv[4] = 5;
+    g_cv[24] = 0x85; /* 5 - 5: stop at once */
+    tick_speed(50, true, 1);
+    tick_speed(0, true, 1);
+    TEST_ASSERT_EQUAL_UINT8(0, s_applied_speed);
+}
+
+/* The rotor may still turn when a stop resets the control state. */
+static void assert_reverse_waits(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, motor_set_speed(40, true));
+    uint8_t idle = 0;
+    while (idle < 20U) {
+        motor_tick();
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_1]);
+        if (mock_ledc_duty[LEDC_CHANNEL_0] != 0U) break;
+        ++idle;
+    }
+    TEST_ASSERT_TRUE(idle >= MOTOR_REVERSE_DEAD_TICKS && idle < 20U);
+}
+
+static void test_reverse_pause_survives_stop_and_bench_test(void)
+{
+    tick_speed(40, false, MOTOR_REVERSE_DEAD_TICKS + 3U);
+    TEST_ASSERT_TRUE(mock_ledc_duty[LEDC_CHANNEL_1] > 0U);
+    motor_emergency_stop();
+    assert_reverse_waits();
+
+    motor_emergency_stop();
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, false, 1000U));
+    for (uint8_t i = 0; i <= MOTOR_REVERSE_DEAD_TICKS; ++i) motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_1]);
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(0U, true, 1U));
+    assert_reverse_waits();
+}
+
+/* A stopped bench test restarted the other way: same pause. */
+static void test_bench_restart_in_other_direction_waits(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, false, 1000U));
+    for (uint8_t i = 0; i <= MOTOR_REVERSE_DEAD_TICKS; ++i) motor_tick();
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(0U, false, 1U));
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 1000U));
+    for (uint8_t i = 0; i < MOTOR_REVERSE_DEAD_TICKS; ++i) {
+        motor_tick();
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    }
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
 }
 
 static void test_reverse_ramp_finishes_on_other_channel(void)
@@ -1729,7 +1923,7 @@ static void test_low_packets_reset_on_stop(void)
 {
     g_cv[2] = 10;
     tick_speed(2, true, 2);
-    motor_stop();
+    (void)motor_set_speed(0, true);
     motor_tick();  /* applied == 0: accumulator reset */
     TEST_ASSERT_EQUAL_UINT32(0, mock_ledc_duty[LEDC_CHANNEL_0]);
 
@@ -1741,7 +1935,7 @@ static void test_low_packets_reset_on_stop(void)
     motor_tick();
     TEST_ASSERT_EQUAL_UINT32(0, mock_ledc_duty[LEDC_CHANNEL_0]);
 
-    motor_stop();
+    (void)motor_set_speed(0, true);
     motor_tick();
     motor_bemf_diag_t d;
     motor_bemf_diag(&d);
@@ -1861,6 +2055,29 @@ static void test_bemf_regulate_negative_integral_backcalc(void)
     TEST_ASSERT_TRUE(duty < 260U);
 }
 
+/* CV54..56 take effect while running; a new Ki keeps the output steady. */
+static void test_pid_cvs_apply_without_reboot(void)
+{
+    tick_speed(63U, true, 1);
+    float kp = s_pid_kp, kd = s_pid_kd;
+    s_pid_integral = 1000.0f;
+    float held = s_pid_ki * s_pid_integral;
+    g_cv[54] = 255;
+    g_cv[55] = 200;
+    g_cv[56] = 255;
+    refresh_pid();
+    TEST_ASSERT_TRUE(s_pid_kp > kp);
+    TEST_ASSERT_TRUE(s_pid_kd > kd);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, held, s_pid_ki * s_pid_integral);
+
+    g_cv[54] = 0;
+    g_cv[55] = 0;
+    tick_speed(63U, true, 1); /* the motor tick picks it up by itself */
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.10f, s_pid_kp);
+    TEST_ASSERT_TRUE(s_pid_ki == 0.0f);
+    TEST_ASSERT_TRUE(s_pid_integral == 0.0f);
+}
+
 static void test_calibrated_duty_curve_used_as_base(void)
 {
     settings_bemf_duty_t dc;
@@ -1973,7 +2190,7 @@ static void test_motor_is_moving_reports_target_or_applied(void)
     TEST_ASSERT_FALSE(motor_is_moving());
     tick_speed(10U, true, 1);
     TEST_ASSERT_TRUE(motor_is_moving());
-    motor_stop();
+    (void)motor_set_speed(0, true);
     motor_tick();
     TEST_ASSERT_FALSE(motor_is_moving());
 }
@@ -2009,7 +2226,7 @@ static void test_motor_runtime_duty_avg_includes_diag_coast(void)
     TEST_ASSERT_EQUAL_UINT32(404U, d.duty);
     TEST_ASSERT_EQUAL_UINT32(402U, d.duty_avg); /* 404 * 0.995 = 401.98 -> 402 */
     TEST_ASSERT_EQUAL_UINT32(404U, s_last_duty_req);
-    motor_stop();
+    (void)motor_set_speed(0, true);
     motor_tick();
     motor_bemf_diag(&d);
     TEST_ASSERT_EQUAL_UINT32(0U, d.duty_avg);
@@ -2064,6 +2281,12 @@ static void test_motor_test_mode_tick_drives_open_loop(void)
     TEST_ASSERT_FALSE(fwd);
     TEST_ASSERT_TRUE(left > 0U && left <= 1000U);
 
+    /* The other direction starts after the reversal dead time. */
+    for (uint8_t i = 0; i < MOTOR_REVERSE_DEAD_TICKS; ++i) {
+        motor_tick();
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_1]);
+    }
+    drive_telemetry_reset_locked();
     motor_tick();
     TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_1]);
     TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
@@ -2647,6 +2870,248 @@ static void test_bridge_capture_busy_during_bench_test(void)
     motor_emergency_stop();
 }
 
+/* ---- audit 2026-12-24 regressions ----------------------------------- */
+
+static void test_no_nvs_write_inside_critical_section(void)
+{
+    motor_set_rail_voltage_mv(2500);
+    g_sweep_max_duty = 0;
+    g_adc_hook = sweep_bemf_adc;
+    g_delay_hook = sweep_rail_refresh;
+    g_create_hook = run_task_now;
+    start_calibration_and_run();
+    g_create_hook = NULL;
+    g_delay_hook = NULL;
+    motor_bemf_cal_info_t info;
+    motor_bemf_cal_info(&info);
+    TEST_ASSERT_EQUAL(MOTOR_BEMF_CAL_SUCCEEDED, info.result);
+    TEST_ASSERT_TRUE(g_nvs_writes > 0U);
+    TEST_ASSERT_EQUAL_INT(0, g_critical_depth);
+    TEST_ASSERT_EQUAL_UINT32(0, g_nvs_in_critical);
+}
+
+/* The sweep table replaces the speed curve, but must not lift user limits. */
+static void load_full_range_duty_table(void)
+{
+    settings_bemf_duty_t dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.version = SETTINGS_BEMF_DUTY_VERSION;
+    dc.count = 2U;
+    dc.speed[0] = 1U;
+    dc.speed[1] = 126U;
+    dc.duty[0] = 100U;
+    dc.duty[1] = 970U;
+    TEST_ASSERT_EQUAL(ESP_OK, settings_bemf_duty_save(&dc));
+    cal_duty_reload();
+    TEST_ASSERT_TRUE(s_bemf_duty_valid);
+}
+
+static void test_calibrated_duty_respects_cv5_limit(void)
+{
+    g_cv[5] = 100;
+    load_full_range_duty_table();
+    tick_speed(126U, true, 1);
+    TEST_ASSERT_TRUE(mock_ledc_duty[LEDC_CHANNEL_0] > 0U);
+    TEST_ASSERT_TRUE(mock_ledc_duty[LEDC_CHANNEL_0] <= speed_duty(126U));
+}
+
+static void test_calibrated_duty_respects_cv66_trim(void)
+{
+    load_full_range_duty_table();
+    g_cv[66] = 64;
+    tick_speed(50U, true, 1);
+    TEST_ASSERT_UINT32_WITHIN(1U, s_bemf_duty_table[50] / 2U,
+                              mock_ledc_duty[LEDC_CHANNEL_0]);
+}
+
+/* CV5 rescales the throttle: every step still changes the speed. */
+static void test_calibrated_cv5_keeps_full_throttle_range(void)
+{
+    load_full_range_duty_table();
+    tick_speed(63U, true, 1);
+    TEST_ASSERT_EQUAL_UINT32(s_bemf_duty_table[63], mock_ledc_duty[LEDC_CHANNEL_0]);
+    g_cv[5] = 150;
+    g_cv[6] = 75;
+    uint32_t previous = 0;
+    for (uint8_t speed = 1U; speed <= 126U; ++speed) {
+        uint32_t duty = calibrated_duty_locked(speed, speed_duty(126U), 128U, -1);
+        TEST_ASSERT_TRUE(duty > previous);
+        previous = duty;
+    }
+    TEST_ASSERT_EQUAL_UINT32(600U, previous);
+    /* A limit below the calibrated minimum still wins. */
+    TEST_ASSERT_EQUAL_UINT32(60U, calibrated_duty_locked(126U, 60U, 128U, -1));
+}
+
+static void test_calibrated_duty_respects_cv95_trim(void)
+{
+    load_full_range_duty_table();
+    g_cv[95] = 64;
+    tick_speed(50U, false, MOTOR_REVERSE_DEAD_TICKS + 3U);
+    TEST_ASSERT_UINT32_WITHIN(1U, s_bemf_duty_table[50] / 2U,
+                              mock_ledc_duty[LEDC_CHANNEL_1]);
+    tick_speed(0U, false, 1);
+    tick_speed(50U, true, MOTOR_REVERSE_DEAD_TICKS + 3U);
+    TEST_ASSERT_EQUAL_UINT32(s_bemf_duty_table[50], mock_ledc_duty[LEDC_CHANNEL_0]);
+}
+
+/* A motor that reaches exactly the BEMF belonging to the new duty is on target:
+ * the regulator must not push it back to the untrimmed or unlimited speed. */
+static void test_calibrated_pid_target_follows_cv5_and_trim(void)
+{
+    load_full_range_duty_table();
+    s_bemf_enabled = true;
+    s_bemf_acquired = true;
+    s_bemf_valid = true;
+    for (unsigned i = 0; i < 2U; ++i) {
+        uint32_t vmax = i == 0U ? 600U : LEDC_MAX;
+        uint8_t trim = i == 0U ? 128U : 80U;
+        uint32_t base = calibrated_duty_locked(126U, vmax, trim, -1);
+        float frac = notch_lerp(s_cal_frac_table, duty_table_pos((float)base)) / 1024.0f;
+        TEST_ASSERT_TRUE(frac < (float)s_cal_frac_table[126] / 1024.0f * 0.9f);
+        s_bemf_filtered = frac * 1000.0f;
+        s_pid_integral = s_last_corr = s_pid_prev_error = 0.0f;
+        s_bemf_deadband = false;
+        bool closed = false;
+        TEST_ASSERT_UINT32_WITHIN(1U, base, bemf_regulate(base, 126U, 1000U, &closed));
+        TEST_ASSERT_TRUE(closed);
+    }
+    /* Above 100 % the target rises too, but never past the measurable ceiling. */
+    (void)calibrated_duty_locked(50U, LEDC_MAX, 160U, -1);
+    TEST_ASSERT_TRUE(s_bemf_target_scale > 1.0f);
+    TEST_ASSERT_EQUAL_UINT32(LEDC_MAX, calibrated_duty_locked(126U, LEDC_MAX, 255U, -1));
+    TEST_ASSERT_TRUE(s_bemf_target_scale * (float)s_cal_frac_table[126] <= 1024.0f);
+    TEST_ASSERT_EQUAL_UINT32(0U, calibrated_duty_locked(50U, LEDC_MAX, 0U, -1));
+}
+
+/* Same rule with the built-in BEMF curve, i.e. without a stored calibration. */
+static void test_builtin_curve_pid_target_follows_cv5_and_trim(void)
+{
+    TEST_ASSERT_FALSE(s_bemf_duty_valid);
+    tick_speed(100U, true, 1);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, s_bemf_target_scale);
+    uint32_t full = speed_duty(100U);
+
+    g_cv[66] = 96;
+    tick_speed(100U, true, 1);
+    TEST_ASSERT_EQUAL_FLOAT(0.75f, s_bemf_target_scale);
+    g_cv[66] = 128;
+
+    g_cv[5] = 150;
+    tick_speed(100U, true, 1);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, (float)speed_duty(100U) / (float)full,
+                             s_bemf_target_scale);
+    TEST_ASSERT_TRUE(s_bemf_target_scale < 0.95f);
+
+    /* On target at the reduced speed: the regulator adds nothing. */
+    uint32_t base = speed_duty(100U);
+    s_bemf_enabled = s_bemf_acquired = s_bemf_valid = true;
+    s_bemf_filtered = (float)s_cal_frac_table[100] / 1024.0f * s_bemf_target_scale * 1000.0f;
+    s_pid_integral = s_last_corr = s_pid_prev_error = 0.0f;
+    s_bemf_deadband = false;
+    bool closed = false;
+    TEST_ASSERT_EQUAL_UINT32(base, bemf_regulate(base, 100U, 1000U, &closed));
+    TEST_ASSERT_TRUE(closed);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, s_bemf_filtered, s_last_target);
+    g_cv[5] = 255;
+
+    g_cv[95] = 64;
+    tick_speed(100U, false, MOTOR_REVERSE_DEAD_TICKS + 3U);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, s_bemf_target_scale);
+}
+
+static void test_builtin_curve_target_limits(void)
+{
+    /* CV2/CV6 shape the open-loop curve only, as before. */
+    g_cv[2] = 60;
+    g_cv[6] = 90;
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, curve_target_scale(40U, 128U));
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, curve_target_scale(126U, 128U));
+    /* More than 100 %: the target stays measurable. */
+    TEST_ASSERT_TRUE(curve_target_scale(50U, 160U) > 1.0f);
+    TEST_ASSERT_TRUE(curve_target_scale(126U, 255U) * (float)s_cal_frac_table[126] <=
+                     fmaxf((float)s_cal_frac_table[126], BEMF_CEILING * 1024.0f) + 0.5f);
+    /* 28-point table: its top entry CV94 is the speed limit. */
+    g_cv[29] |= 0x10U;
+    g_cv[94] = 51;
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.2f, curve_target_scale(60U, 128U));
+    g_cv[94] = 0;
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, curve_target_scale(60U, 128U));
+}
+
+static void test_no_kickstart_on_reversal(void)
+{
+    g_cv[65] = 255;
+    tick_speed(50, true, KICK_TICKS + 2U);
+    TEST_ASSERT_EQUAL_UINT32(speed_duty(50), mock_ledc_duty[LEDC_CHANNEL_0]);
+    uint32_t peak = 0;
+    for (unsigned i = 0; i < 20U; ++i) {
+        tick_speed(50, false, 1);
+        if (mock_ledc_duty[LEDC_CHANNEL_1] > peak) peak = mock_ledc_duty[LEDC_CHANNEL_1];
+    }
+    TEST_ASSERT_EQUAL_UINT32(speed_duty(50), peak);
+}
+
+/* A slow CV3 ramp keeps speed 0 for several ticks after the dead time. */
+static void test_no_kickstart_on_reversal_with_ramp(void)
+{
+    g_cv[65] = 255;
+    tick_speed(50, true, KICK_TICKS + 2U);
+    g_cv[3] = 5;
+    uint32_t peak = 0;
+    for (unsigned i = 0; i < 60U; ++i) {
+        tick_speed(50, false, 1);
+        if (mock_ledc_duty[LEDC_CHANNEL_1] > peak) peak = mock_ledc_duty[LEDC_CHANNEL_1];
+    }
+    TEST_ASSERT_TRUE(peak > 0U);
+    TEST_ASSERT_TRUE(peak <= speed_duty(50));
+}
+
+/* From a real standstill the kick still works in either direction. */
+static void test_kickstart_kept_when_starting_backwards_from_rest(void)
+{
+    g_cv[65] = 255;
+    tick_speed(50, true, KICK_TICKS + 2U);
+    tick_speed(0, true, 5);
+    uint32_t peak = 0;
+    for (unsigned i = 0; i < 20U; ++i) {
+        tick_speed(50, false, 1);
+        if (mock_ledc_duty[LEDC_CHANNEL_1] > peak) peak = mock_ledc_duty[LEDC_CHANNEL_1];
+    }
+    TEST_ASSERT_TRUE(peak > speed_duty(50));
+}
+
+static void test_bench_reversal_has_dead_time(void)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, true, 5000U));
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_0]);
+    TEST_ASSERT_EQUAL(ESP_OK, motor_test_duty(300U, false, 5000U));
+    for (unsigned i = 0; i < MOTOR_REVERSE_DEAD_TICKS; ++i) {
+        motor_tick();
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_0]);
+        TEST_ASSERT_EQUAL_UINT32(0U, mock_ledc_duty[LEDC_CHANNEL_1]);
+    }
+    motor_tick();
+    TEST_ASSERT_EQUAL_UINT32(300U, mock_ledc_duty[LEDC_CHANNEL_1]);
+}
+
+static unsigned g_adc_reads;
+static void count_adc_reads(int ch) { (void)ch; ++g_adc_reads; }
+
+/* motor_bemf_check() owns the ADC and the bridge between its own windows. */
+static void test_tick_does_not_sample_during_bemf_check(void)
+{
+    g_adc_reads = 0;
+    g_adc_hook = count_adc_reads;
+    s_bemf_check_active = true;
+    for (unsigned i = 0; i < 120U; ++i) motor_tick();
+    s_bemf_check_active = false;
+    TEST_ASSERT_EQUAL_UINT32(0, g_adc_reads);
+    for (unsigned i = 0; i < 120U; ++i) motor_tick();
+    TEST_ASSERT_TRUE(g_adc_reads > 0U);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2657,6 +3122,7 @@ int main(void)
     RUN_TEST(test_speed_duty_table_non_monotonic_no_wrap);
     RUN_TEST(test_speed_duty_vhigh_zero);
     RUN_TEST(test_boot_safe_drives_both_inputs_low);
+    RUN_TEST(test_estop_latch_blocks_motion_until_released);
     RUN_TEST(test_inhibit_owners_are_independent);
     RUN_TEST(test_emergency_stop_coasts_and_rejects_stale_output);
     RUN_TEST(test_inhibit_coasts_immediately);
@@ -2687,6 +3153,7 @@ int main(void)
     RUN_TEST(test_bemf_check_static_only);
     RUN_TEST(test_bemf_check_detects_stuck_high);
     RUN_TEST(test_bemf_check_spin_polarity);
+    RUN_TEST(test_drive_after_bemf_check_waits);
     RUN_TEST(test_bemf_check_inhibited);
     RUN_TEST(test_bemf_diagnostics_and_base_info);
     RUN_TEST(test_adc_dump_failure_is_reported);
@@ -2696,6 +3163,12 @@ int main(void)
     RUN_TEST(test_motor_stop_helper);
     RUN_TEST(test_consist_accel_decel_offsets);
     RUN_TEST(test_reverse_ramp_finishes_on_other_channel);
+    RUN_TEST(test_consist_rate_is_signed);
+    RUN_TEST(test_reverse_pause_survives_stop_and_bench_test);
+    RUN_TEST(test_bench_restart_in_other_direction_waits);
+    RUN_TEST(test_speed_table_steps_match_their_cvs);
+    RUN_TEST(test_cv5_cv6_one_is_not_used);
+    RUN_TEST(test_calibration_does_not_depend_on_speed_limits);
     RUN_TEST(test_trim_cv66_and_zero);
     RUN_TEST(test_kickstart_table_base);
     RUN_TEST(test_coast_read);
@@ -2742,6 +3215,7 @@ int main(void)
     RUN_TEST(test_bemf_regulate_low_speed_warmup);
     RUN_TEST(test_bemf_regulate_dt_clamp);
     RUN_TEST(test_bemf_regulate_negative_integral_backcalc);
+    RUN_TEST(test_pid_cvs_apply_without_reboot);
     RUN_TEST(test_calibrated_duty_curve_used_as_base);
     RUN_TEST(test_bemf_sample_failure_notes_loss);
     RUN_TEST(test_motor_task_realigns_after_long_tick);
@@ -2783,5 +3257,18 @@ int main(void)
     RUN_TEST(test_wave_capture_samples_and_restores_drive);
     RUN_TEST(test_wave_capture_reports_no_samples);
     RUN_TEST(test_bridge_capture_busy_during_bench_test);
+    RUN_TEST(test_no_nvs_write_inside_critical_section);
+    RUN_TEST(test_calibrated_duty_respects_cv5_limit);
+    RUN_TEST(test_calibrated_duty_respects_cv66_trim);
+    RUN_TEST(test_calibrated_cv5_keeps_full_throttle_range);
+    RUN_TEST(test_calibrated_duty_respects_cv95_trim);
+    RUN_TEST(test_calibrated_pid_target_follows_cv5_and_trim);
+    RUN_TEST(test_builtin_curve_pid_target_follows_cv5_and_trim);
+    RUN_TEST(test_builtin_curve_target_limits);
+    RUN_TEST(test_no_kickstart_on_reversal);
+    RUN_TEST(test_no_kickstart_on_reversal_with_ramp);
+    RUN_TEST(test_kickstart_kept_when_starting_backwards_from_rest);
+    RUN_TEST(test_bench_reversal_has_dead_time);
+    RUN_TEST(test_tick_does_not_sample_during_bemf_check);
     return UNITY_END();
 }

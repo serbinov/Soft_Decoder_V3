@@ -149,7 +149,6 @@ static bool g_motor_inhibited;
 static esp_err_t g_motor_release_err;
 static bool g_applied_nonzero;
 static int g_motor_set_calls;
-static int g_motor_ramp_stop_calls;
 static int g_motor_release_calls;
 static bool g_maintenance_exclusive;
 static esp_err_t g_maintenance_err = ESP_OK;
@@ -303,12 +302,6 @@ esp_err_t motor_set_speed(uint8_t speed, bool forward)
     return g_motor_set_err;
 }
 
-void motor_stop(void)
-{
-    ++g_motor_ramp_stop_calls;
-    g_motor_stop_calls++;
-}
-
 void motor_emergency_stop(void)
 {
     g_motor_inhibited = true;
@@ -426,7 +419,7 @@ void setUp(void)
     g_motor_inhibited = false;
     g_motor_release_err = ESP_OK;
     g_applied_nonzero = false;
-    g_motor_set_calls = g_motor_ramp_stop_calls = g_motor_release_calls = 0;
+    g_motor_set_calls = g_motor_release_calls = 0;
     g_maintenance_exclusive = false;
     g_maintenance_err = ESP_OK;
     g_maintenance_depth = 0;
@@ -747,7 +740,6 @@ static void test_motor_maintenance_release_failure_still_coasts(void)
     TEST_ASSERT_EQUAL_INT(1, g_motor_release_calls);
     TEST_ASSERT_TRUE(g_motor_inhibited);
     TEST_ASSERT_EQUAL_INT(0, g_maintenance_depth);
-    TEST_ASSERT_EQUAL_INT(0, g_motor_ramp_stop_calls);
 }
 
 static void test_motor_deadline_coasts_without_cv4_ramp(void)
@@ -758,7 +750,6 @@ static void test_motor_deadline_coasts_without_cv4_ramp(void)
     TEST_ASSERT_FALSE(g_maintenance_exclusive);
     TEST_ASSERT_EQUAL_INT(1, g_motor_set_calls);
     TEST_ASSERT_EQUAL_INT(1, g_motor_stop_calls);
-    TEST_ASSERT_EQUAL_INT(0, g_motor_ramp_stop_calls);
     TEST_ASSERT_EQUAL_INT64(100000, mock_timer_now_us - start);
     TEST_ASSERT_EQUAL_INT(0, g_maintenance_depth);
 }
@@ -787,6 +778,15 @@ static void test_selftest_act_fn_sweep(void)
     g_apply_calls = 0;
     TEST_ASSERT_EQUAL_UINT8(SETTINGS_FUNC_MAP_COUNT, selftest_act_fn_sweep(50));
     TEST_ASSERT_EQUAL_INT(SETTINGS_FUNC_MAP_COUNT * 2, g_apply_calls); /* on + off */
+
+    /* A subscribed caller is fed every step; others are left alone. */
+    int fed = mock_task_wdt_reset_calls;
+    (void)selftest_act_fn_sweep(50);
+    TEST_ASSERT_EQUAL_INT(fed, mock_task_wdt_reset_calls);
+    mock_task_wdt_subscribed = 1;
+    (void)selftest_act_fn_sweep(50);
+    mock_task_wdt_subscribed = 0;
+    TEST_ASSERT_EQUAL_INT(fed + SETTINGS_FUNC_MAP_COUNT, mock_task_wdt_reset_calls);
 }
 
 static void test_selftest_act_aux_sweep(void)

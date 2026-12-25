@@ -70,7 +70,7 @@ uint32_t web_file_size(const char *path)
  * and the previous upload path. Empty on failure. */
 bool web_lib_base_name(const char *in, char *out, size_t out_len)
 {
-    char safe[WEB_LIB_NAME_MAX];
+    char safe[WEB_LIB_NAME_MAX + 4]; /* the longest base name plus ".wav" */
     sanitize_name(in, safe, sizeof(safe));
     size_t sl = strlen(safe);
     if (sl > 4U && strcasecmp(safe + sl - 4U, ".wav") == 0) {
@@ -241,7 +241,7 @@ bool web_wav_probe(FILE *f, uint16_t *format, uint16_t *channels,
         if (fseek(f, pos, SEEK_SET) != 0) return false;
         if (fread(cid, 1, 4, f) != 4 || fread(&csize, 1, 4, f) != 4) return false;
         long body = pos + 8;
-        if ((long)((uint32_t)body + csize) > flen) return false;
+        if ((uint64_t)body + csize > (uint64_t)flen) return false;
         if (!memcmp(cid, "fmt ", 4) && csize >= 16U) {
             uint8_t fm[20];
             size_t want = csize < sizeof(fm) ? csize : sizeof(fm);

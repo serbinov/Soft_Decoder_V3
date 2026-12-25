@@ -40,6 +40,10 @@ static bool s_dc_candidate_forward;
 static uint8_t s_dc_candidate_votes;
 static uint32_t s_dc_generation;
 static bool s_dcc_motor_owned;
+/* Emergency stop release on DC: the rail must stay at zero for 0.5 s, so a
+ * single bad sample does not restart the locomotive. */
+#define DC_ESTOP_ZERO_SAMPLES 10
+static uint8_t s_estop_zero_samples;
 static portMUX_TYPE s_track_mux = portMUX_INITIALIZER_UNLOCKED;
 
 void track_note_dcc_motor_command(void)
@@ -132,8 +136,9 @@ static void track_adc_step(bool *was_driving)
     uint32_t generation;
     if (!web_control_rails_begin(&generation)) {
         /* Source transition owns the stop. Former DC owners must never write
-         * a delayed zero over a new web command. */
-        *was_driving = false;
+         * a delayed zero over a new web command. A merely busy lease is not a
+         * transition: keep the flag so the next iteration still stops. */
+        if (!web_control_is_rails()) *was_driving = false;
         return;
     }
     /* CV access/source admission can yield. Recheck the sample at the actual
@@ -145,6 +150,22 @@ static void track_adc_step(bool *was_driving)
     bool driving = track_is_dc_mode() && permitted;
     uint8_t dc_speed = dc_speed_step(s_rail_mv);
     bool dc_forward = s_dc_forward ^ ((cv29 & 0x01U) != 0U);
+    if (motor_estop_latched()) {
+        portENTER_CRITICAL(&s_track_mux);
+        bool dcc_owned = s_dcc_motor_owned;
+        portEXIT_CRITICAL(&s_track_mux);
+        /* A dead rail under DCC control is a dropout, not a throttle at zero. */
+        if (!driving || dc_speed != 0U || dcc_owned) {
+            s_estop_zero_samples = 0;
+        } else if (++s_estop_zero_samples >= DC_ESTOP_ZERO_SAMPLES) {
+            s_estop_zero_samples = 0;
+            (void)motor_set_inhibit_reason(MOTOR_INHIBIT_ESTOP, false);
+            web_log_event("Стоп", "экстренный стоп снят: нет напряжения DC");
+        }
+        driving = false;
+    } else {
+        s_estop_zero_samples = 0;
+    }
     if (driving) {
         if (motor_set_speed(dc_speed, dc_forward) == ESP_OK) {
             web_motion_changed(dc_speed, dc_forward);
